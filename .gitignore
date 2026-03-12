@@ -1,0 +1,11 @@
+/_build/
+/cover/
+/deps/
+/erl_crash.dump
+/tmp/
+/priv/static/assets/
+/priv/static/cache_manifest.json
+/assets/node_modules/
+/.elixir_ls/
+/.DS_Store
+/data/
