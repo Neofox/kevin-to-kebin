@@ -4,9 +4,10 @@ defmodule Kebin.MeetingsTest do
   alias Kebin.Meetings
 
   test "publisher-controlled lifecycle archives before summary and replay" do
-    meeting = Meetings.create_meeting(%{title: "Architecture review"})
+    meeting = Meetings.create_meeting(%{title: "Architecture review", asr_language: "ko"})
 
     assert meeting.status == "live"
+    assert meeting.asr_language == "ko"
     assert is_binary(meeting.publisher_key)
     assert Enum.any?(Meetings.list_meetings(), &(&1.id == meeting.id))
 
@@ -26,6 +27,9 @@ defmodule Kebin.MeetingsTest do
 
     assert {:error, :meeting_still_live} =
              Meetings.request_summary(meeting.id, [], ["en", "ko"], "full")
+
+    assert {:ok, meeting} = Meetings.update_meeting_asr_language(meeting.id, "en")
+    assert meeting.asr_language == "en"
 
     profile =
       Meetings.create_voice_profile(%{

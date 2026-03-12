@@ -8,7 +8,12 @@ defmodule KebinWeb.MeetingApiController do
   end
 
   def create(conn, params) do
-    meeting = Meetings.create_meeting(%{title: params["title"]})
+    meeting =
+      Meetings.create_meeting(%{
+        title: params["title"],
+        asr_language: params["asr_language"]
+      })
+
     json(conn, %{meeting: meeting})
   end
 

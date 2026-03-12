@@ -1,0 +1,15 @@
+[project]
+name = "kebin-qwen-tts-service"
+version = "0.1.0"
+description = "FastAPI wrapper for Qwen TTS used by Kebin"
+dependencies = [
+  "fastapi>=0.115,<1.0",
+  "python-multipart>=0.0.9,<1.0",
+  "qwen-tts",
+  "soundfile>=0.13,<1.0",
+  "uvicorn[standard]>=0.30,<1.0",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"

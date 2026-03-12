@@ -29,9 +29,17 @@ defmodule Kebin.Meetings do
   end
 
   def meeting_snapshot(meeting_id) do
-    meeting_id
-    |> ensure_started()
-    |> GenServer.call(:snapshot)
+    pid = ensure_started(meeting_id)
+
+    try do
+      GenServer.call(pid, :snapshot, 15_000)
+    catch
+      :exit, {:timeout, _details} ->
+        %{
+          meeting: get_meeting!(meeting_id),
+          publisher_connected: false
+        }
+    end
   end
 
   def claim_publisher(meeting_id, client_id) do
@@ -39,42 +47,36 @@ defmodule Kebin.Meetings do
   end
 
   def claim_publisher(meeting_id, client_id, publisher_key) do
-    meeting_id
-    |> ensure_started()
-    |> GenServer.call({:claim_publisher, client_id, publisher_key})
+    call_server(meeting_id, {:claim_publisher, client_id, publisher_key})
   end
 
   def release_publisher(meeting_id, client_id) do
-    meeting_id
-    |> ensure_started()
-    |> GenServer.call({:release_publisher, client_id})
+    call_server(meeting_id, {:release_publisher, client_id})
   end
 
   def ingest_audio_chunk(meeting_id, payload, meta) do
-    meeting_id
-    |> ensure_started()
-    |> GenServer.call({:ingest_audio, payload, meta}, 15_000)
+    call_server(meeting_id, {:ingest_audio, payload, meta}, 15_000)
   end
 
   def request_summary(meeting_id, segment_ids, languages, mode) do
-    meeting_id
-    |> ensure_started()
-    |> GenServer.call({:request_summary, segment_ids, languages, mode}, 15_000)
+    call_server(meeting_id, {:request_summary, segment_ids, languages, mode}, 180_000)
   end
 
   def request_tts(meeting_id, voice_profile_id, source_type, source_ids) do
     voice_profile =
       get_voice_profile!(voice_profile_id)
 
-    meeting_id
-    |> ensure_started()
-    |> GenServer.call({:request_tts, voice_profile, source_type, source_ids}, 15_000)
+    call_server(meeting_id, {:request_tts, voice_profile, source_type, source_ids}, 15_000)
+  end
+
+  def update_meeting_asr_language(meeting_id, asr_language) do
+    normalized = Model.normalize_asr_language(asr_language)
+
+    call_server(meeting_id, {:update_asr_language, normalized}, 15_000)
   end
 
   def end_meeting(meeting_id) do
-    meeting_id
-    |> ensure_started()
-    |> GenServer.call(:end_meeting, 15_000)
+    call_server(meeting_id, :end_meeting, 15_000)
   end
 
   def end_meeting_if_publisher(meeting_id, publisher_key) do
@@ -173,18 +175,15 @@ defmodule Kebin.Meetings do
   end
 
   def broadcast_segment(meeting_id, segment, translation) do
-    Phoenix.PubSub.broadcast(Kebin.PubSub, topic(meeting_id), {:segment, segment, translation})
-    broadcast_meeting(Store.load_meeting(meeting_id))
+    broadcast_and_refresh(meeting_id, {:segment, segment, translation})
   end
 
   def broadcast_summary(meeting_id, summary, job) do
-    Phoenix.PubSub.broadcast(Kebin.PubSub, topic(meeting_id), {:summary, summary, job})
-    broadcast_meeting(Store.load_meeting(meeting_id))
+    broadcast_and_refresh(meeting_id, {:summary, summary, job})
   end
 
   def broadcast_tts(meeting_id, artifact, job) do
-    Phoenix.PubSub.broadcast(Kebin.PubSub, topic(meeting_id), {:tts, artifact, job})
-    broadcast_meeting(Store.load_meeting(meeting_id))
+    broadcast_and_refresh(meeting_id, {:tts, artifact, job})
   end
 
   def broadcast_runtime(meeting_id, runtime) do
@@ -198,5 +197,16 @@ defmodule Kebin.Meetings do
 
   defp broadcast_history do
     Phoenix.PubSub.broadcast(Kebin.PubSub, @history_topic, {:history_updated, list_meetings()})
+  end
+
+  defp call_server(meeting_id, message, timeout \\ 5_000) do
+    meeting_id
+    |> ensure_started()
+    |> GenServer.call(message, timeout)
+  end
+
+  defp broadcast_and_refresh(meeting_id, event) do
+    Phoenix.PubSub.broadcast(Kebin.PubSub, topic(meeting_id), event)
+    broadcast_meeting(Store.load_meeting(meeting_id))
   end
 end

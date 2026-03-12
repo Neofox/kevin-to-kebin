@@ -1,6 +1,7 @@
 defmodule Kebin.Meetings.Model do
   @moduledoc false
 
+  @asr_languages ~w(en ko)
   @summary_languages ~w(en ko)
   @default_settings %{
     preferred_translation_language: "ko"
@@ -14,6 +15,8 @@ defmodule Kebin.Meetings.Model do
       id: new_id(),
       publisher_key: publisher_key(),
       title: title,
+      asr_language:
+        normalize_asr_language(Map.get(attrs, :asr_language) || Map.get(attrs, "asr_language")),
       status: "live",
       created_at: now,
       updated_at: now,
@@ -119,6 +122,7 @@ defmodule Kebin.Meetings.Model do
     %{
       id: meeting.id,
       title: meeting.title,
+      asr_language: meeting.asr_language,
       status: meeting.status,
       created_at: meeting.created_at,
       updated_at: meeting.updated_at,
@@ -134,6 +138,7 @@ defmodule Kebin.Meetings.Model do
       id: raw["id"],
       publisher_key: raw["publisher_key"],
       title: raw["title"],
+      asr_language: normalize_asr_language(raw["asr_language"]),
       status: raw["status"] || "live",
       created_at: raw["created_at"],
       updated_at: raw["updated_at"] || raw["created_at"],
@@ -166,7 +171,11 @@ defmodule Kebin.Meetings.Model do
   end
 
   def summary_languages, do: @summary_languages
+  def asr_languages, do: @asr_languages
   def default_settings, do: @default_settings
+
+  def normalize_asr_language(language) when language in @asr_languages, do: language
+  def normalize_asr_language(_language), do: "en"
 
   defp normalize_map(map) do
     map

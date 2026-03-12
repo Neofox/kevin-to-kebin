@@ -19,10 +19,12 @@ defmodule KebinWeb.MeetingLive do
         publisher_client_id: unique_client_id(),
         publisher_key: nil,
         publisher?: false,
+        summary_loading: false,
         settings: settings,
         voice_profiles: voice_profiles
       )
       |> assign_replay_form()
+      |> assign_asr_form()
 
     if connected?(socket) do
       Meetings.subscribe(meeting_id)
@@ -41,10 +43,9 @@ defmodule KebinWeb.MeetingLive do
 
     {:noreply,
      socket
-     |> assign(:meeting, meeting)
+     |> assign_meeting(meeting)
      |> assign(:publisher_key, if(publisher?, do: publisher_key))
-     |> assign(:publisher?, publisher?)
-     |> assign_replay_form()}
+     |> assign(:publisher?, publisher?)}
   end
 
   @impl true
@@ -63,17 +64,23 @@ defmodule KebinWeb.MeetingLive do
   end
 
   def handle_event("request_summary", _params, socket) do
-    case Meetings.request_summary(
-           socket.assigns.meeting.id,
-           [],
-           summary_languages(socket.assigns.settings),
-           "full"
-         ) do
-      {:ok, _summaries} ->
-        {:noreply, put_flash(socket, :info, "Meeting summary generated.")}
-
-      {:error, :meeting_still_live} ->
+    cond do
+      socket.assigns.meeting.status != "ended" ->
         {:noreply, put_flash(socket, :error, "Finish the meeting first.")}
+
+      socket.assigns.summary_loading ->
+        {:noreply, socket}
+
+      true ->
+        meeting_id = socket.assigns.meeting.id
+        languages = summary_languages(socket.assigns.settings)
+
+        {:noreply,
+         socket
+         |> assign(:summary_loading, true)
+         |> start_async(:request_summary, fn ->
+           Meetings.request_summary(meeting_id, [], languages, "full")
+         end)}
     end
   end
 
@@ -88,6 +95,24 @@ defmodule KebinWeb.MeetingLive do
 
   def handle_event("update_replay", %{"replay" => params}, socket) do
     {:noreply, assign(socket, :replay_form, replay_form(params))}
+  end
+
+  def handle_event(
+        "update_asr_language",
+        %{"meeting_asr" => %{"asr_language" => asr_language}},
+        socket
+      ) do
+    if socket.assigns.publisher? and socket.assigns.meeting.status == "live" do
+      {:ok, meeting} =
+        Meetings.update_meeting_asr_language(socket.assigns.meeting.id, asr_language)
+
+      {:noreply,
+       socket
+       |> assign_meeting(meeting)
+       |> put_flash(:info, "Speech recognition language updated.")}
+    else
+      {:noreply, put_flash(socket, :error, "Only the live publisher can change this setting.")}
+    end
   end
 
   def handle_event("generate_meeting_tts", %{"replay" => params}, socket) do
@@ -119,7 +144,7 @@ defmodule KebinWeb.MeetingLive do
 
   @impl true
   def handle_info({:meeting_updated, meeting}, socket) do
-    {:noreply, socket |> assign(:meeting, meeting) |> assign_replay_form()}
+    {:noreply, assign_meeting(socket, meeting)}
   end
 
   def handle_info({:runtime, runtime}, socket) do
@@ -134,16 +159,21 @@ defmodule KebinWeb.MeetingLive do
     {:noreply, socket |> assign(:settings, settings) |> assign_replay_form()}
   end
 
-  def handle_info({:segment, _segment, _translation}, socket) do
-    {:noreply, assign(socket, :meeting, Meetings.get_meeting!(socket.assigns.meeting.id))}
+  def handle_info({event, _record, _payload}, socket) when event in [:segment, :summary, :tts] do
+    {:noreply, refresh_meeting(socket)}
   end
 
-  def handle_info({:summary, _summary, _job}, socket) do
-    {:noreply, assign(socket, :meeting, Meetings.get_meeting!(socket.assigns.meeting.id))}
+  @impl true
+  def handle_async(:request_summary, {:ok, {:ok, _summaries}}, socket) do
+    {:noreply, summary_finished(socket, :info, "Meeting summary generated.")}
   end
 
-  def handle_info({:tts, _artifact, _job}, socket) do
-    {:noreply, assign(socket, :meeting, Meetings.get_meeting!(socket.assigns.meeting.id))}
+  def handle_async(:request_summary, {:ok, {:error, :meeting_still_live}}, socket) do
+    {:noreply, summary_finished(socket, :error, "Finish the meeting first.")}
+  end
+
+  def handle_async(:request_summary, {:exit, reason}, socket) do
+    {:noreply, summary_finished(socket, :error, "Summary generation failed: #{inspect(reason)}")}
   end
 
   @impl true
@@ -237,6 +267,12 @@ defmodule KebinWeb.MeetingLive do
                     </span>
                   </div>
                   <div class="status-line">
+                    <span class="status-label">Spoken language</span>
+                    <span class="status-value text-base">
+                      {language_label(@meeting.asr_language)}
+                    </span>
+                  </div>
+                  <div class="status-line">
                     <span class="status-label">Translation target</span>
                     <span class="status-value text-base">
                       {language_label(display_translation_language(@meeting, @settings))}
@@ -258,6 +294,22 @@ defmodule KebinWeb.MeetingLive do
                   >
                     Finish Meet
                   </.button>
+
+                  <.form
+                    :if={@meeting.status == "live" && @publisher?}
+                    for={@asr_form}
+                    id="meeting-asr-form"
+                    phx-change="update_asr_language"
+                    class="mt-4 space-y-3"
+                  >
+                    <.input
+                      field={@asr_form[:asr_language]}
+                      type="select"
+                      label="Speech recognition language"
+                      options={asr_language_options()}
+                      class="select select-bordered w-full bg-white"
+                    />
+                  </.form>
 
                   <div
                     :if={@meeting.status == "live" && !@publisher?}
@@ -314,9 +366,10 @@ defmodule KebinWeb.MeetingLive do
                 <.button
                   :if={@meeting.status == "ended"}
                   phx-click="request_summary"
+                  disabled={@summary_loading}
                   class="btn bg-stone-900 text-white hover:bg-stone-700"
                 >
-                  {if @meeting.summaries == [], do: "Generate", else: "Refresh"}
+                  {summary_button_label(@meeting.summaries, @summary_loading)}
                 </.button>
               </div>
 
@@ -413,6 +466,13 @@ defmodule KebinWeb.MeetingLive do
     )
   end
 
+  defp assign_meeting(socket, meeting) do
+    socket
+    |> assign(:meeting, meeting)
+    |> assign_replay_form()
+    |> assign_asr_form()
+  end
+
   defp assign_replay_form(socket) do
     current =
       socket.assigns[:replay_form]
@@ -433,6 +493,14 @@ defmodule KebinWeb.MeetingLive do
     )
   end
 
+  defp assign_asr_form(socket) do
+    assign(
+      socket,
+      :asr_form,
+      to_form(%{"asr_language" => socket.assigns.meeting.asr_language}, as: :meeting_asr)
+    )
+  end
+
   defp replay_form(params), do: to_form(params, as: :replay)
 
   defp default_replay_language(settings), do: settings.preferred_translation_language
@@ -450,6 +518,11 @@ defmodule KebinWeb.MeetingLive do
     preferred = settings.preferred_translation_language
     languages = Enum.uniq([preferred, "en"])
     Enum.map(languages, &{language_label(&1), &1})
+  end
+
+  defp asr_language_options do
+    Meetings.Model.asr_languages()
+    |> Enum.map(&{language_label(&1), &1})
   end
 
   defp voice_profile_options(voice_profiles) do
@@ -495,6 +568,22 @@ defmodule KebinWeb.MeetingLive do
   defp summary_language_label(_language), do: "English summary"
 
   defp summary_order(summary), do: if(summary.language == "en", do: 0, else: 1)
+
+  defp summary_button_label(_summaries, true), do: "Generating..."
+  defp summary_button_label([], false), do: "Generate"
+  defp summary_button_label(_summaries, false), do: "Refresh"
+
+  defp refresh_meeting(socket) do
+    socket.assigns.meeting.id
+    |> Meetings.get_meeting!()
+    |> then(&assign_meeting(socket, &1))
+  end
+
+  defp summary_finished(socket, kind, message) do
+    socket
+    |> assign(:summary_loading, false)
+    |> put_flash(kind, message)
+  end
 
   defp tts_label("meeting-ko"), do: "Korean meeting replay"
   defp tts_label("meeting-ja"), do: "Japanese meeting replay"

@@ -11,14 +11,18 @@ defmodule KebinWeb.HomeLive do
      assign(socket,
        page_title: "Kebin Local Meeting Interpreter",
        meetings: Meetings.list_meetings(),
-       create_form: to_form(%{"title" => ""}, as: :meeting),
+       create_form: to_form(%{"title" => "", "asr_language" => "en"}, as: :meeting),
        join_form: to_form(%{"id" => ""}, as: :join)
      )}
   end
 
   @impl true
   def handle_event("create", %{"meeting" => params}, socket) do
-    meeting = Meetings.create_meeting(%{title: blank_to_nil(params["title"])})
+    meeting =
+      Meetings.create_meeting(%{
+        title: blank_to_nil(params["title"]),
+        asr_language: params["asr_language"]
+      })
 
     {:noreply,
      socket
@@ -64,6 +68,13 @@ defmodule KebinWeb.HomeLive do
                   label="Meeting title"
                   placeholder="Weekly sync, architecture review, daily standup"
                   class="input input-bordered w-full bg-white"
+                />
+                <.input
+                  field={@create_form[:asr_language]}
+                  type="select"
+                  label="Spoken language"
+                  options={asr_language_options()}
+                  class="select select-bordered w-full bg-white"
                 />
                 <.button class="btn w-full border-none bg-stone-950 text-white hover:bg-stone-800">
                   Create and become publisher
@@ -143,4 +154,12 @@ defmodule KebinWeb.HomeLive do
 
   defp status_badge("ended"), do: "status-badge archived"
   defp status_badge(_status), do: "status-badge live"
+
+  defp asr_language_options do
+    Meetings.Model.asr_languages()
+    |> Enum.map(&{language_label(&1), &1})
+  end
+
+  defp language_label("ko"), do: "Korean"
+  defp language_label(_language), do: "English"
 end

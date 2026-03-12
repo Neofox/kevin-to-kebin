@@ -10,6 +10,32 @@ import Config
 config :kebin,
   generators: [timestamp_type: :utc_datetime],
   inference_adapter: Kebin.Inference.MockAdapter,
+  inference_services: [
+    llm: [
+      base_url: "http://127.0.0.1:1234/v1",
+      path: "/chat/completions",
+      model: "qwen3.5-4b-mlx",
+      api_key: nil,
+      connect_timeout: 15_000,
+      receive_timeout: 120_000
+    ],
+    asr: [
+      base_url: "http://127.0.0.1:8091",
+      path: "/v1/transcriptions",
+      api_key: nil,
+      language: nil,
+      min_bytes: 32,
+      connect_timeout: 15_000,
+      receive_timeout: 120_000
+    ],
+    tts: [
+      base_url: "http://127.0.0.1:8092",
+      path: "/v1/voice-clone",
+      api_key: nil,
+      connect_timeout: 15_000,
+      receive_timeout: 120_000
+    ]
+  ],
   storage_root: Path.expand("../data", __DIR__),
   voice_upload_dir: Path.expand("../priv/static/uploads/voices", __DIR__),
   generated_audio_dir: Path.expand("../priv/static/generated_audio", __DIR__)

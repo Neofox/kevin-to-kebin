@@ -9,3 +9,6 @@
 /.elixir_ls/
 /.DS_Store
 /data/
+.env
+.env.local
+.env.*.local

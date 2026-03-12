@@ -1,5 +1,71 @@
 import Config
 
+dotenv_value = fn raw ->
+  trimmed = String.trim(raw)
+
+  cond do
+    String.length(trimmed) >= 2 and String.starts_with?(trimmed, "\"") and
+        String.ends_with?(trimmed, "\"") ->
+      trimmed
+      |> String.trim_leading("\"")
+      |> String.trim_trailing("\"")
+      |> String.replace("\\n", "\n")
+      |> String.replace("\\\"", "\"")
+
+    String.length(trimmed) >= 2 and String.starts_with?(trimmed, "'") and
+        String.ends_with?(trimmed, "'") ->
+      trimmed
+      |> String.trim_leading("'")
+      |> String.trim_trailing("'")
+
+    true ->
+      trimmed
+  end
+end
+
+load_dotenv = fn path ->
+  if File.exists?(path) do
+    path
+    |> File.stream!([], :line)
+    |> Enum.each(fn line ->
+      trimmed = String.trim(line)
+
+      cond do
+        trimmed == "" or String.starts_with?(trimmed, "#") ->
+          :ok
+
+        true ->
+          normalized = String.replace_prefix(trimmed, "export ", "")
+
+          case String.split(normalized, "=", parts: 2) do
+            [key, value] ->
+              env_key = String.trim(key)
+
+              if env_key != "" and is_nil(System.get_env(env_key)) do
+                System.put_env(env_key, dotenv_value.(value))
+              end
+
+            _other ->
+              :ok
+          end
+      end
+    end)
+  end
+end
+
+if config_env() != :test do
+  for file_name <- [
+        ".env",
+        ".env.local",
+        ".env.#{config_env()}",
+        ".env.#{config_env()}.local"
+      ] do
+    file_name
+    |> Path.expand(Path.expand("..", __DIR__))
+    |> load_dotenv.()
+  end
+end
+
 # config/runtime.exs is executed for all environments, including
 # during releases. It is executed after compilation and before the
 # system starts, so it is typically used to load production configuration
@@ -21,6 +87,36 @@ if System.get_env("PHX_SERVER") do
 end
 
 config :kebin, KebinWeb.Endpoint, http: [port: String.to_integer(System.get_env("PORT", "4000"))]
+
+if config_env() != :test and System.get_env("KEBIN_INFERENCE_ADAPTER") == "service" do
+  config :kebin, :inference_adapter, Kebin.Inference.ServiceAdapter
+end
+
+config :kebin, :inference_services,
+  llm: [
+    base_url: System.get_env("KEBIN_LLM_BASE_URL", "http://127.0.0.1:1234/v1"),
+    path: System.get_env("KEBIN_LLM_PATH", "/chat/completions"),
+    model: System.get_env("KEBIN_LLM_MODEL", "qwen3.5-4b-mlx"),
+    api_key: System.get_env("KEBIN_LLM_API_KEY"),
+    connect_timeout: String.to_integer(System.get_env("KEBIN_LLM_CONNECT_TIMEOUT", "15000")),
+    receive_timeout: String.to_integer(System.get_env("KEBIN_LLM_RECEIVE_TIMEOUT", "120000"))
+  ],
+  asr: [
+    base_url: System.get_env("KEBIN_ASR_BASE_URL", "http://127.0.0.1:8091"),
+    path: System.get_env("KEBIN_ASR_PATH", "/v1/transcriptions"),
+    api_key: System.get_env("KEBIN_ASR_API_KEY"),
+    language: System.get_env("KEBIN_ASR_LANGUAGE"),
+    min_bytes: String.to_integer(System.get_env("KEBIN_ASR_MIN_BYTES", "32")),
+    connect_timeout: String.to_integer(System.get_env("KEBIN_ASR_CONNECT_TIMEOUT", "15000")),
+    receive_timeout: String.to_integer(System.get_env("KEBIN_ASR_RECEIVE_TIMEOUT", "120000"))
+  ],
+  tts: [
+    base_url: System.get_env("KEBIN_TTS_BASE_URL", "http://127.0.0.1:8092"),
+    path: System.get_env("KEBIN_TTS_PATH", "/v1/voice-clone"),
+    api_key: System.get_env("KEBIN_TTS_API_KEY"),
+    connect_timeout: String.to_integer(System.get_env("KEBIN_TTS_CONNECT_TIMEOUT", "15000")),
+    receive_timeout: String.to_integer(System.get_env("KEBIN_TTS_RECEIVE_TIMEOUT", "120000"))
+  ]
 
 if config_env() == :prod do
   # The secret key base is used to sign/encrypt cookies and other secrets.

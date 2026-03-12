@@ -29,8 +29,15 @@ const csrfToken = document.querySelector("meta[name='csrf-token']").getAttribute
 
 const MeetingPublisher = {
   mounted() {
-    this.mediaRecorder = null
     this.mediaStream = null
+    this.audioContext = null
+    this.sourceNode = null
+    this.processorNode = null
+    this.monitorGain = null
+    this.captureTimer = null
+    this.audioChunks = []
+    this.capturedFrames = 0
+    this.isCapturing = false
     this.channel = null
     this.socketConnection = null
     this.chunkDurationMs = 1800
@@ -55,7 +62,7 @@ const MeetingPublisher = {
 
   syncState() {
     const active = this.el.dataset.isPublisher === "true" && this.el.dataset.meetingStatus === "live"
-    const recording = this.mediaRecorder?.state === "recording"
+    const recording = this.isCapturing
 
     if (this.toggleButton) {
       this.toggleButton.disabled = !active
@@ -74,7 +81,7 @@ const MeetingPublisher = {
   },
 
   toggleCapture() {
-    if (this.mediaRecorder?.state === "recording") {
+    if (this.isCapturing) {
       this.pauseCapture()
     } else {
       this.startCapture()
@@ -82,10 +89,10 @@ const MeetingPublisher = {
   },
 
   startCapture() {
-    if (this.mediaRecorder?.state === "recording") return
+    if (this.isCapturing) return
 
-    if (!window.MediaRecorder || !navigator.mediaDevices?.getUserMedia) {
-      this.pushEvent("publisher_status", {state: "error", message: "MediaRecorder is not available on this device."})
+    if (!(window.AudioContext || window.webkitAudioContext) || !navigator.mediaDevices?.getUserMedia) {
+      this.pushEvent("publisher_status", {state: "error", message: "Audio capture is not available on this device."})
       return
     }
 
@@ -124,34 +131,59 @@ const MeetingPublisher = {
   async beginRecording() {
     try {
       this.mediaStream = await navigator.mediaDevices.getUserMedia({audio: true})
-      const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "audio/webm"
-      this.mediaRecorder = new MediaRecorder(this.mediaStream, {mimeType})
-      this.mediaRecorder.addEventListener("dataavailable", async event => {
-        if (!event.data || event.data.size === 0 || !this.channel) return
-        const payload = await this.blobToBase64(event.data)
-        this.channel.push("audio_chunk", {
-          payload,
-          mime_type: event.data.type,
-          duration_ms: this.chunkDurationMs,
-        })
-      })
-      this.mediaRecorder.start(this.chunkDurationMs)
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext
+      this.audioContext = new AudioContextClass()
+      this.sourceNode = this.audioContext.createMediaStreamSource(this.mediaStream)
+      this.processorNode = this.audioContext.createScriptProcessor(4096, 1, 1)
+      this.monitorGain = this.audioContext.createGain()
+      this.monitorGain.gain.value = 0
+
+      this.processorNode.onaudioprocess = event => {
+        const input = event.inputBuffer.getChannelData(0)
+        this.audioChunks.push(new Float32Array(input))
+        this.capturedFrames += input.length
+      }
+
+      this.sourceNode.connect(this.processorNode)
+      this.processorNode.connect(this.monitorGain)
+      this.monitorGain.connect(this.audioContext.destination)
+
+      this.captureTimer = window.setInterval(() => {
+        this.flushAudioChunk()
+      }, this.chunkDurationMs)
+
+      this.isCapturing = true
       this.pushEvent("publisher_status", {state: "capturing", message: "Live microphone streaming is active."})
       this.syncState()
     } catch (_error) {
       this.pushEvent("publisher_status", {state: "error", message: "Microphone permission was denied."})
-      this.teardown()
+      this.teardownCapture()
     }
   },
 
+  flushAudioChunk() {
+    if (!this.channel || !this.audioContext || this.capturedFrames === 0) return
+
+    const samples = mergeAudioChunks(this.audioChunks, this.capturedFrames)
+    const wav = encodeWav(samples, this.audioContext.sampleRate)
+    const durationMs = Math.round((samples.length / this.audioContext.sampleRate) * 1000)
+
+    this.audioChunks = []
+    this.capturedFrames = 0
+
+    this.channel.push("audio_chunk", {
+      payload: arrayBufferToBase64(wav),
+      mime_type: "audio/wav",
+      duration_ms: durationMs,
+    })
+  },
+
   pauseCapture() {
-    if (this.mediaRecorder && this.mediaRecorder.state !== "inactive") {
-      this.mediaRecorder.stop()
+    if (this.isCapturing) {
+      this.flushAudioChunk()
     }
 
-    if (this.mediaStream) {
-      this.mediaStream.getTracks().forEach(track => track.stop())
-    }
+    this.teardownCapture()
 
     if (this.channel) {
       this.channel.leave()
@@ -161,26 +193,111 @@ const MeetingPublisher = {
       this.socketConnection.disconnect()
     }
 
-    this.mediaRecorder = null
-    this.mediaStream = null
     this.channel = null
     this.socketConnection = null
     this.pushEvent("publisher_status", {state: "paused", message: "Transcription is paused. Start again to resume streaming."})
     this.syncState()
   },
 
+  teardownCapture() {
+    if (this.captureTimer) {
+      window.clearInterval(this.captureTimer)
+      this.captureTimer = null
+    }
+
+    if (this.processorNode) {
+      this.processorNode.disconnect()
+      this.processorNode.onaudioprocess = null
+    }
+
+    if (this.sourceNode) {
+      this.sourceNode.disconnect()
+    }
+
+    if (this.monitorGain) {
+      this.monitorGain.disconnect()
+    }
+
+    if (this.audioContext) {
+      this.audioContext.close()
+    }
+
+    if (this.mediaStream) {
+      this.mediaStream.getTracks().forEach(track => track.stop())
+    }
+
+    this.audioContext = null
+    this.sourceNode = null
+    this.processorNode = null
+    this.monitorGain = null
+    this.mediaStream = null
+    this.audioChunks = []
+    this.capturedFrames = 0
+    this.isCapturing = false
+  },
+
   teardown() {
     this.pauseCapture()
     this.toggleButton?.removeEventListener("click", this.toggleCapture)
   },
+}
 
-  async blobToBase64(blob) {
-    const buffer = await blob.arrayBuffer()
-    const bytes = new Uint8Array(buffer)
-    let binary = ""
-    bytes.forEach(byte => { binary += String.fromCharCode(byte) })
-    return btoa(binary)
+function mergeAudioChunks(chunks, totalFrames) {
+  const merged = new Float32Array(totalFrames)
+  let offset = 0
+
+  chunks.forEach(chunk => {
+    merged.set(chunk, offset)
+    offset += chunk.length
+  })
+
+  return merged
+}
+
+function encodeWav(samples, sampleRate) {
+  const buffer = new ArrayBuffer(44 + samples.length * 2)
+  const view = new DataView(buffer)
+
+  writeAscii(view, 0, "RIFF")
+  view.setUint32(4, 36 + samples.length * 2, true)
+  writeAscii(view, 8, "WAVE")
+  writeAscii(view, 12, "fmt ")
+  view.setUint32(16, 16, true)
+  view.setUint16(20, 1, true)
+  view.setUint16(22, 1, true)
+  view.setUint32(24, sampleRate, true)
+  view.setUint32(28, sampleRate * 2, true)
+  view.setUint16(32, 2, true)
+  view.setUint16(34, 16, true)
+  writeAscii(view, 36, "data")
+  view.setUint32(40, samples.length * 2, true)
+
+  let offset = 44
+  samples.forEach(sample => {
+    const clipped = Math.max(-1, Math.min(1, sample))
+    const value = clipped < 0 ? clipped * 0x8000 : clipped * 0x7FFF
+    view.setInt16(offset, value, true)
+    offset += 2
+  })
+
+  return buffer
+}
+
+function writeAscii(view, offset, text) {
+  for (let index = 0; index < text.length; index += 1) {
+    view.setUint8(offset + index, text.charCodeAt(index))
   }
+}
+
+function arrayBufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer)
+  let binary = ""
+
+  bytes.forEach(byte => {
+    binary += String.fromCharCode(byte)
+  })
+
+  return btoa(binary)
 }
 
 const CopyMeetingId = {

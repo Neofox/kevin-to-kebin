@@ -1,0 +1,379 @@
+defmodule Kebin.Inference.ServiceAdapter do
+  @moduledoc false
+
+  @behaviour Kebin.Inference.Adapter
+
+  alias Kebin.Inference.HttpClient
+  alias Kebin.Meetings.Store
+
+  @supported_languages %{
+    "en" => "English",
+    "ja" => "Japanese",
+    "ko" => "Korean",
+    "zh" => "Chinese"
+  }
+
+  @impl true
+  def transcribe_chunk(meeting, payload, meta) do
+    if byte_size(payload) < asr_config()[:min_bytes] do
+      nil
+    else
+      fields =
+        [
+          multipart_field("audio", payload, audio_file_name(meta), mime_type(meta)),
+          {"meeting_id", meeting.id},
+          {"duration_ms", to_string(duration_ms(meta))}
+        ]
+        |> maybe_put_form_field("language", meeting_asr_language(meeting))
+
+      body =
+        HttpClient.post_multipart!(asr_config(), asr_config()[:path], fields)
+
+      body
+      |> transcription_text()
+      |> blank_to_nil()
+    end
+  end
+
+  @impl true
+  def translate_segment(text, language) when language in [nil, "", "en"], do: text
+
+  def translate_segment(text, language) do
+    prompt = """
+    Translate the input into #{language_name(language)}.
+    Keep the wording concise and natural.
+    Return only the translated text.
+
+    Input:
+    #{text}
+
+    /no_think
+    """
+
+    llm_json!(
+      system_prompt: "You translate meeting transcripts.",
+      user_prompt: prompt,
+      temperature: 0.1,
+      max_tokens: 300,
+      schema: %{
+        "name" => "translation_response",
+        "strict" => true,
+        "schema" => %{
+          "type" => "object",
+          "properties" => %{
+            "translation" => %{"type" => "string"}
+          },
+          "required" => ["translation"]
+        }
+      }
+    )
+    |> Map.get("translation", "")
+    |> String.trim()
+  end
+
+  @impl true
+  def summarize(meeting, segments, language, mode) do
+    transcript = summary_transcript(segments)
+
+    prompt = """
+    Summarize this meeting transcript in #{language_name(language)}.
+    Use the mode "#{mode}" as intent:
+    - full: summarize the complete meeting
+    - auto-final: final summary after the meeting ended
+    - any other value: summarize only the selected range
+
+    Meeting title: #{meeting.title}
+
+    Transcript:
+    #{transcript}
+
+    /no_think
+    """
+
+    llm_json!(
+      system_prompt: "You write meeting summaries for a transcript archive.",
+      user_prompt: prompt,
+      temperature: 0.2,
+      max_tokens: 900,
+      schema: %{
+        "name" => "meeting_summary",
+        "strict" => true,
+        "schema" => %{
+          "type" => "object",
+          "properties" => %{
+            "title" => %{"type" => "string"},
+            "text" => %{"type" => "string"}
+          },
+          "required" => ["title", "text"]
+        }
+      }
+    )
+    |> normalize_summary(language, mode)
+  end
+
+  @impl true
+  def synthesize(text, voice_profile) do
+    reference_path = voice_profile_path(voice_profile)
+    audio_binary = File.read!(reference_path)
+
+    body =
+      HttpClient.post_multipart!(tts_config(), tts_config()[:path], [
+        multipart_field(
+          "reference_audio",
+          audio_binary,
+          voice_profile.original_file_name,
+          mime_type(reference_path)
+        ),
+        {"reference_text", voice_profile.reference_text || ""},
+        {"text", text},
+        {"language", tts_language(text)}
+      ])
+
+    output_binary =
+      body
+      |> Map.get("audio_base64")
+      |> case do
+        nil -> raise "tts service response missing audio_base64"
+        encoded -> Base.decode64!(encoded)
+      end
+
+    extension = Map.get(body, "audio_extension", ".wav")
+    file_name = "tts-#{System.system_time(:millisecond)}#{normalize_extension(extension)}"
+    audio_url = Store.write_generated_audio(file_name, output_binary)
+
+    %{
+      audio_url: audio_url,
+      duration_ms: Map.get(body, "duration_ms", estimated_duration_ms(text))
+    }
+  end
+
+  defp llm_chat!(opts) do
+    request = %{
+      model: llm_config()[:model],
+      messages: [
+        %{role: "system", content: opts[:system_prompt]},
+        %{role: "user", content: opts[:user_prompt]}
+      ],
+      temperature: opts[:temperature] || 0.2,
+      max_tokens: opts[:max_tokens] || 900
+    }
+
+    body =
+      HttpClient.post_json!(
+        llm_config(),
+        llm_config()[:path],
+        maybe_put_response_format(request, opts[:schema])
+      )
+
+    body
+    |> llm_response_content()
+    |> case do
+      nil ->
+        raise "llm response missing choices[0].message.content: #{inspect(truncate_body(body))}"
+
+      content ->
+        sanitize_llm_output(content)
+    end
+  end
+
+  defp llm_json!(opts) do
+    llm_chat!(opts)
+    |> decode_json_output!()
+  end
+
+  defp normalize_summary(payload, language, mode) do
+    title =
+      payload
+      |> Map.get("title")
+      |> blank_to_nil()
+      |> case do
+        nil -> default_summary_title(language, mode)
+        value -> value
+      end
+
+    text =
+      payload
+      |> Map.get("text", "")
+      |> String.trim()
+
+    %{title: title, text: text}
+  end
+
+  defp summary_transcript([]), do: "(no transcript available)"
+
+  defp summary_transcript(segments) do
+    Enum.map_join(segments, "\n", fn segment ->
+      "[#{segment.sequence}] #{segment.text}"
+    end)
+  end
+
+  defp transcription_text(%{"text" => text}) when is_binary(text), do: text
+
+  defp transcription_text(%{"segments" => [%{"text" => text} | _rest]}) when is_binary(text),
+    do: text
+
+  defp transcription_text(_body), do: nil
+
+  defp duration_ms(meta) do
+    meta["duration_ms"] || meta[:duration_ms] || 0
+  end
+
+  defp audio_file_name(meta) do
+    extension =
+      meta
+      |> mime_type()
+      |> extension_from_mime()
+
+    "chunk#{extension}"
+  end
+
+  defp mime_type(meta) when is_map(meta) do
+    meta
+    |> then(fn data -> data["mime_type"] || data[:mime_type] || "audio/webm" end)
+    |> String.split(";", parts: 2)
+    |> List.first()
+  end
+
+  defp mime_type(path) when is_binary(path) do
+    case Path.extname(path) do
+      ".m4a" -> "audio/mp4"
+      ".mp3" -> "audio/mpeg"
+      ".wav" -> "audio/wav"
+      ".webm" -> "audio/webm"
+      _other -> "application/octet-stream"
+    end
+  end
+
+  defp extension_from_mime("audio/mp4"), do: ".m4a"
+  defp extension_from_mime("audio/mpeg"), do: ".mp3"
+  defp extension_from_mime("audio/wav"), do: ".wav"
+  defp extension_from_mime("audio/webm"), do: ".webm"
+  defp extension_from_mime(_mime), do: ".bin"
+
+  defp multipart_field(name, binary, file_name, content_type) do
+    {name, {binary, filename: file_name, content_type: content_type}}
+  end
+
+  defp normalize_extension("." <> _rest = extension), do: extension
+  defp normalize_extension(extension), do: ".#{extension}"
+
+  defp estimated_duration_ms(text), do: max(String.length(text) * 55, 1_500)
+
+  defp blank_to_nil(nil), do: nil
+  defp blank_to_nil(""), do: nil
+  defp blank_to_nil(text), do: if(String.trim(text) == "", do: nil, else: String.trim(text))
+
+  defp maybe_put_response_format(request, nil), do: request
+
+  defp maybe_put_response_format(request, schema) do
+    Map.put(request, :response_format, %{
+      type: "json_schema",
+      json_schema: schema
+    })
+  end
+
+  defp maybe_put_form_field(fields, _key, nil), do: fields
+  defp maybe_put_form_field(fields, _key, ""), do: fields
+  defp maybe_put_form_field(fields, key, value), do: fields ++ [{key, value}]
+
+  defp sanitize_llm_output(content) do
+    content
+    |> strip_think_tags()
+    |> strip_thinking_process()
+    |> String.trim()
+  end
+
+  defp decode_json_output!(content) do
+    case Jason.decode(content) do
+      {:ok, decoded} ->
+        decoded
+
+      {:error, _reason} ->
+        content
+        |> extract_json_object!()
+        |> Jason.decode!()
+    end
+  end
+
+  defp extract_json_object!(content) do
+    case Regex.run(~r/\{.*\}/s, content) do
+      [json] -> json
+      _other -> raise "llm response was not valid JSON: #{inspect(content)}"
+    end
+  end
+
+  defp llm_response_content(body) do
+    case get_in(body, ["choices", Access.at(0), "message", "content"]) do
+      content when is_binary(content) ->
+        content
+
+      content when is_list(content) ->
+        Enum.map_join(content, "", &content_part_text/1)
+
+      nil ->
+        get_in(body, ["choices", Access.at(0), "text"]) ||
+          get_in(body, ["response", "output_text"]) ||
+          get_in(body, ["error", "message"])
+    end
+  end
+
+  defp content_part_text(%{"text" => text}) when is_binary(text), do: text
+
+  defp content_part_text(%{"type" => "output_text", "text" => text}) when is_binary(text),
+    do: text
+
+  defp content_part_text(other), do: inspect(other)
+
+  defp truncate_body(body) do
+    body
+    |> inspect(limit: 20, printable_limit: 500)
+  end
+
+  defp strip_think_tags(content) do
+    Regex.replace(~r/<think>.*?<\/think>/su, content, "")
+  end
+
+  defp strip_thinking_process(content) do
+    case Regex.split(~r/\bThinking Process:\b/iu, content, parts: 2) do
+      [head, _tail] -> head
+      [single] -> single
+    end
+  end
+
+  defp voice_profile_path(voice_profile) do
+    Application.fetch_env!(:kebin, :voice_upload_dir)
+    |> Path.join(voice_profile.stored_file_name)
+  end
+
+  defp language_name(language), do: Map.get(@supported_languages, language, language)
+
+  defp meeting_asr_language(meeting) do
+    meeting[:asr_language] || asr_config()[:language]
+  end
+
+  defp tts_language(text) do
+    cond do
+      String.match?(text, ~r/\p{Hangul}/u) -> "Korean"
+      String.match?(text, ~r/\p{Han}/u) -> "Chinese"
+      String.match?(text, ~r/\p{Hiragana}|\p{Katakana}/u) -> "Japanese"
+      true -> "English"
+    end
+  end
+
+  defp default_summary_title("ko", "auto-final"), do: "최종 한국어 요약"
+  defp default_summary_title("ko", "full"), do: "전체 회의 한국어 요약"
+  defp default_summary_title("ko", _mode), do: "선택 구간 한국어 요약"
+  defp default_summary_title(_language, "auto-final"), do: "Final Meeting Summary"
+  defp default_summary_title(_language, "full"), do: "Full Meeting Summary"
+  defp default_summary_title(_language, _mode), do: "Selected Range Summary"
+
+  defp llm_config, do: config!(:llm)
+  defp asr_config, do: config!(:asr)
+  defp tts_config, do: config!(:tts)
+
+  defp config!(key) do
+    :kebin
+    |> Application.fetch_env!(:inference_services)
+    |> Keyword.fetch!(key)
+  end
+end

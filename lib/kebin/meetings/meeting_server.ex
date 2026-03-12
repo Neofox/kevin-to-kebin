@@ -57,9 +57,10 @@ defmodule Kebin.Meetings.MeetingServer do
           {:reply, :ignored, state}
 
         text ->
-          {segment, translation, meeting} = append_segment(state.meeting, text, meta)
+          {segment, meeting} = append_transcript_segment(state.meeting, text, meta)
           new_state = %{state | meeting: meeting}
-          Meetings.broadcast_segment(meeting.id, segment, translation)
+          maybe_translate_segment_async(self(), meeting, segment)
+          Meetings.broadcast_segment(meeting.id, segment, nil)
           {:reply, {:ok, segment}, new_state}
       end
     end
@@ -90,6 +91,17 @@ defmodule Kebin.Meetings.MeetingServer do
     end
   end
 
+  def handle_call({:update_asr_language, asr_language}, _from, state) do
+    updated_meeting =
+      state.meeting
+      |> Map.put(:asr_language, asr_language)
+      |> Map.put(:updated_at, now())
+      |> Store.save_meeting()
+
+    Meetings.broadcast_meeting(updated_meeting)
+    {:reply, {:ok, updated_meeting}, %{state | meeting: updated_meeting}}
+  end
+
   def handle_call(:end_meeting, _from, state) do
     if state.meeting.status == "ended" do
       {:reply, {:ok, state.meeting}, state}
@@ -111,9 +123,33 @@ defmodule Kebin.Meetings.MeetingServer do
     end
   end
 
-  defp append_segment(meeting, text, meta) do
-    target_language = Meetings.get_settings().preferred_translation_language
+  @impl true
+  def handle_info(
+        {:translation_ready, meeting_id, segment, target_language, translation_text},
+        state
+      ) do
+    if state.meeting.id == meeting_id do
+      if Enum.any?(state.meeting.translation_segments, &(&1.transcript_segment_id == segment.id)) do
+        {:noreply, state}
+      else
+        translation =
+          Model.new_translation_segment(meeting_id, segment.id, translation_text, target_language)
 
+        updated_meeting =
+          state.meeting
+          |> Map.update!(:translation_segments, &(&1 ++ [translation]))
+          |> Map.put(:updated_at, now())
+          |> Store.save_meeting()
+
+        Meetings.broadcast_segment(meeting_id, segment, translation)
+        {:noreply, %{state | meeting: updated_meeting}}
+      end
+    else
+      {:noreply, state}
+    end
+  end
+
+  defp append_transcript_segment(meeting, text, meta) do
     duration_ms =
       meta["duration_ms"] ||
         meta[:duration_ms] ||
@@ -128,52 +164,21 @@ defmodule Kebin.Meetings.MeetingServer do
     ended_at_ms = started_at_ms + duration_ms
 
     segment = Model.new_transcript_segment(meeting, text, started_at_ms, ended_at_ms)
-    translation_text = Inference.translate_segment(text, target_language)
-
-    translation =
-      Model.new_translation_segment(meeting.id, segment.id, translation_text, target_language)
 
     updated =
       meeting
       |> Map.update!(:transcript_segments, &(&1 ++ [segment]))
-      |> Map.update!(:translation_segments, &(&1 ++ [translation]))
       |> Map.put(:updated_at, now())
       |> Store.save_meeting()
 
-    {segment, translation, updated}
+    {segment, updated}
   end
 
   defp build_summaries(meeting, segment_ids, languages, mode) do
     source_segments = selected_segments(meeting, segment_ids)
 
     {jobs, summaries} =
-      Enum.map(languages, fn language ->
-        job =
-          meeting.id
-          |> Model.new_job("summary")
-          |> Model.update_job(%{status: "running"})
-
-        result = Inference.summarize(meeting, source_segments, language, mode)
-
-        summary =
-          Model.new_summary(
-            meeting.id,
-            language,
-            mode,
-            Enum.map(source_segments, & &1.id),
-            result.title,
-            result.text
-          )
-
-        completed_job =
-          job
-          |> Model.update_job(%{
-            status: "completed",
-            output_artifact_id: summary.id
-          })
-
-        {completed_job, summary}
-      end)
+      Enum.map(languages, &build_summary(meeting, source_segments, &1, mode))
       |> Enum.unzip()
 
     updated =
@@ -193,7 +198,7 @@ defmodule Kebin.Meetings.MeetingServer do
       |> Model.update_job(%{status: "running"})
 
     text = tts_text(meeting, source_type, source_ids)
-    synthesis = Inference.synthesize(text, voice_profile)
+    synthesis = safe_synthesize(text, voice_profile)
 
     artifact =
       Model.new_tts_artifact(
@@ -239,8 +244,8 @@ defmodule Kebin.Meetings.MeetingServer do
   end
 
   defp tts_text(meeting, "transcript-selection", source_ids) do
-    source_ids
-    |> selected_segments_from_ids(meeting)
+    meeting
+    |> selected_segments(source_ids)
     |> Enum.map_join(" ", & &1.text)
   end
 
@@ -256,12 +261,106 @@ defmodule Kebin.Meetings.MeetingServer do
     |> Enum.map_join(" ", & &1.text)
   end
 
-  defp selected_segments_from_ids(ids, meeting) do
-    id_set = MapSet.new(ids)
-    Enum.filter(meeting.transcript_segments, &MapSet.member?(id_set, &1.id))
-  end
-
   defp now do
     DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
+  end
+
+  defp safe_translate_segment(text, language) do
+    Inference.translate_segment(text, language)
+  rescue
+    error ->
+      log_inference_failure("translation", Exception.message(error))
+      text
+  catch
+    kind, reason ->
+      log_inference_failure("translation", inspect({kind, reason}))
+      text
+  end
+
+  defp maybe_translate_segment_async(server_pid, meeting, segment) do
+    target_language = Meetings.get_settings().preferred_translation_language
+
+    if target_language == "en" do
+      send(server_pid, {:translation_ready, meeting.id, segment, "en", segment.text})
+    else
+      Task.start(fn ->
+        translation_text = safe_translate_segment(segment.text, target_language)
+
+        send(
+          server_pid,
+          {:translation_ready, meeting.id, segment, target_language, translation_text}
+        )
+      end)
+    end
+  end
+
+  defp safe_summarize(meeting, source_segments, language, mode) do
+    {:ok, Inference.summarize(meeting, source_segments, language, mode)}
+  rescue
+    error ->
+      log_inference_failure("summary", Exception.message(error))
+      {:error, error}
+  catch
+    kind, reason ->
+      log_inference_failure("summary", inspect({kind, reason}))
+      {:error, reason}
+  end
+
+  defp safe_synthesize(text, voice_profile) do
+    Inference.synthesize(text, voice_profile)
+  rescue
+    error ->
+      log_inference_failure("tts", Exception.message(error))
+      raise error
+  catch
+    kind, reason ->
+      log_inference_failure("tts", inspect({kind, reason}))
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  defp build_summary(meeting, source_segments, language, mode) do
+    job =
+      meeting.id
+      |> Model.new_job("summary")
+      |> Model.update_job(%{status: "running"})
+
+    source_segment_ids = Enum.map(source_segments, & &1.id)
+
+    {title, text, job_updates} =
+      case safe_summarize(meeting, source_segments, language, mode) do
+        {:ok, result} ->
+          {result.title, result.text, %{status: "completed"}}
+
+        {:error, reason} ->
+          {fallback_summary_title(language, mode),
+           fallback_summary_text(source_segments, language),
+           %{status: "failed", error: inspect(reason)}}
+      end
+
+    summary =
+      Model.new_summary(meeting.id, language, mode, source_segment_ids, title, text)
+
+    completed_job =
+      job
+      |> Model.update_job(Map.put(job_updates, :output_artifact_id, summary.id))
+
+    {completed_job, summary}
+  end
+
+  defp log_inference_failure(kind, reason) do
+    require Logger
+    Logger.error("#{kind} failed: #{reason}")
+  end
+
+  defp fallback_summary_title("ko", _mode), do: "한국어 요약"
+  defp fallback_summary_title(_language, _mode), do: "Meeting Summary"
+
+  defp fallback_summary_text([], "ko"), do: "요약할 전사가 없습니다."
+  defp fallback_summary_text([], _language), do: "No transcript available to summarize."
+
+  defp fallback_summary_text(source_segments, _language) do
+    source_segments
+    |> Enum.take(-5)
+    |> Enum.map_join("\n", &"- #{&1.text}")
   end
 end
