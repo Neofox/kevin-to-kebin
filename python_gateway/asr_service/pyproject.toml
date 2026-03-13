@@ -1,11 +1,11 @@
 [project]
-name = "kebin-qwen-asr-service"
+name = "kebin-moonshine-asr-service"
 version = "0.1.0"
-description = "FastAPI wrapper for Qwen ASR used by Kebin"
+description = "FastAPI wrapper for Moonshine ASR used by Kebin"
 dependencies = [
   "fastapi>=0.115,<1.0",
+  "moonshine-voice>=0.0.49,<0.1",
   "python-multipart>=0.0.9,<1.0",
-  "qwen-asr",
   "uvicorn[standard]>=0.30,<1.0",
 ]
 

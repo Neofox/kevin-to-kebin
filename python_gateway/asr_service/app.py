@@ -6,42 +6,66 @@ import platform
 import shutil
 import subprocess
 import tempfile
+import wave
 from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version as package_version
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from moonshine_voice import Transcriber, get_model_for_language, supported_languages
+from moonshine_voice.moonshine_api import (
+    ModelArch,
+    model_arch_to_string,
+    string_to_model_arch,
+)
+from moonshine_voice.utils import load_wav_file
 
 
-app = FastAPI(title="Kebin Qwen ASR Service", version="0.1.0")
+app = FastAPI(title="Kebin Moonshine ASR Service", version="0.2.0")
 logger = logging.getLogger("kebin.asr_service")
 LANGUAGE_ALIASES = {
-    "ar": "Arabic",
-    "cantonese": "Cantonese",
-    "de": "German",
-    "en": "English",
-    "es": "Spanish",
-    "fr": "French",
-    "hi": "Hindi",
-    "id": "Indonesian",
-    "it": "Italian",
-    "ja": "Japanese",
-    "ko": "Korean",
-    "ms": "Malay",
-    "nl": "Dutch",
-    "pt": "Portuguese",
-    "ru": "Russian",
-    "sv": "Swedish",
-    "th": "Thai",
-    "tr": "Turkish",
-    "vi": "Vietnamese",
-    "zh": "Chinese",
+    "ar": "ar",
+    "arabic": "ar",
+    "de": "de",
+    "en": "en",
+    "english": "en",
+    "es": "es",
+    "spanish": "es",
+    "fr": "fr",
+    "hi": "hi",
+    "id": "id",
+    "it": "it",
+    "ja": "ja",
+    "japanese": "ja",
+    "ko": "ko",
+    "korean": "ko",
+    "pt": "pt",
+    "uk": "uk",
+    "ukrainian": "uk",
+    "vi": "vi",
+    "vietnamese": "vi",
+    "zh": "zh",
+    "chinese": "zh",
 }
+DEFAULT_NON_LATIN_MAX_TOKENS_PER_SECOND = 13.0
+
+def env(*keys: str) -> str | None:
+    for key in keys:
+        value = os.getenv(key)
+        if value not in [None, ""]:
+            return value
+
+    return None
+
+
+def log_level() -> str:
+    return env("MOONSHINE_LOG_LEVEL", "QWEN_ASR_LOG_LEVEL") or "INFO"
+
 
 if not logger.handlers:
     logging.basicConfig(
-        level=os.getenv("QWEN_ASR_LOG_LEVEL", "INFO").upper(),
+        level=log_level(),
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
     )
 
@@ -50,18 +74,24 @@ if not logger.handlers:
 def health(check_model: bool = Query(default=False)) -> dict[str, Any]:
     payload = {
         "status": "ok",
-        "model": asr_model_name(),
         "default_language": asr_language(),
+        "model_arch": configured_model_arch_name(),
+        "model_loaded": model_loaded(),
+        "moonshine_voice_version": installed_version("moonshine-voice"),
         "python_version": platform.python_version(),
         "ffmpeg": ffmpeg_info(),
-        "qwen_asr_version": installed_version("qwen-asr"),
-        "model_loaded": model_loaded(),
+        "supported_languages": supported_languages(),
     }
 
     if check_model:
         try:
-            get_asr_model()
-            payload["model_check"] = {"ok": True}
+            model = get_asr_model(asr_language() or "en")
+            payload["model_check"] = {
+                "ok": True,
+                "language": model["language"],
+                "model_arch": model["model_arch"],
+                "model_path": model["model_path"],
+            }
         except Exception as exc:  # pragma: no cover - runtime-only path
             logger.exception("ASR model health check failed")
             payload["status"] = "degraded"
@@ -84,7 +114,7 @@ async def transcriptions(
     normalized_content_type = normalize_content_type(audio.content_type)
     suffix = file_suffix(audio.filename, normalized_content_type)
     payload = await audio.read()
-    requested_language = normalize_asr_language(language or asr_language())
+    requested_language = normalize_asr_language(language or asr_language() or "en")
 
     if not payload:
         raise HTTPException(status_code=400, detail="audio upload is empty")
@@ -100,31 +130,55 @@ async def transcriptions(
 
     temp_path = write_temp_file(payload, suffix)
     decoded_path, conversion = maybe_convert_to_wav(temp_path, normalized_content_type)
+    decoded_audio = audio_debug_info(decoded_path)
 
     logger.info(
-        "audio prepared input_path=%s decoded_path=%s converted=%s ffmpeg_used=%s",
+        "audio prepared input_path=%s decoded_path=%s converted=%s ffmpeg_used=%s conversion_reason=%s decoded_audio=%s",
         temp_path,
         decoded_path,
         conversion["converted"],
         conversion["ffmpeg_used"],
+        conversion["reason"],
+        decoded_audio,
     )
 
     try:
-        model = get_asr_model()
-        result = model.transcribe(audio=decoded_path, language=requested_language)
+        model = get_asr_model(requested_language)
+        audio_data, sample_rate = load_wav_file(decoded_path)
+        transcript = model["transcriber"].transcribe_without_streaming(
+            audio_data,
+            sample_rate=sample_rate,
+            flags=0,
+        )
+
+        segments = transcript_segments(transcript)
+        text = " ".join(segment["text"] for segment in segments).strip()
 
         response = {
-            "text": transcription_text(result),
-            "language": transcription_language(result),
+            "text": text,
+            "language": requested_language,
             "meeting_id": meeting_id,
             "duration_ms": duration_ms,
+            "segments": segments,
+            "debug": {
+                "converted": conversion["converted"],
+                "conversion_reason": conversion["reason"],
+                "decoded_audio": decoded_audio,
+                "ffmpeg_used": conversion["ffmpeg_used"],
+                "input_bytes": len(payload),
+                "input_content_type": normalized_content_type,
+                "model_arch": model["model_arch"],
+                "model_path": model["model_path"],
+                "transcriber_options": model["options"],
+            },
         }
 
         logger.info(
-            "transcription completed meeting_id=%s text_len=%s detected_language=%s",
+            "transcription completed meeting_id=%s text_len=%s language=%s preview=%s",
             meeting_id,
             len(response["text"]),
             response["language"],
+            truncate_text(response["text"], 120),
         )
 
         return response
@@ -150,60 +204,99 @@ async def transcriptions(
             Path(decoded_path).unlink(missing_ok=True)
 
 
-@lru_cache(maxsize=1)
-def get_asr_model() -> Any:
-    from qwen_asr import Qwen3ASRModel
+@lru_cache(maxsize=8)
+def get_asr_model(language: str) -> dict[str, Any]:
+    normalized_language = normalize_asr_language(language or "en")
+    requested_arch = configured_model_arch()
+    model_path, resolved_arch = resolve_model_for_language(normalized_language, requested_arch)
+    options = transcriber_options(normalized_language)
 
-    logger.info("loading ASR model model=%s kwargs=%s", asr_model_name(), load_kwargs())
-    return Qwen3ASRModel.from_pretrained(asr_model_name(), **load_kwargs())
+    logger.info(
+        "loading Moonshine ASR language=%s requested_arch=%s resolved_arch=%s model_path=%s options=%s",
+        normalized_language,
+        configured_model_arch_name(),
+        model_arch_to_string(resolved_arch),
+        model_path,
+        options,
+    )
 
-
-def load_kwargs() -> dict[str, Any]:
-    kwargs: dict[str, Any] = {}
-
-    if device_map := os.getenv("QWEN_ASR_DEVICE_MAP"):
-        kwargs["device_map"] = device_map
-
-    if dtype := resolve_dtype(os.getenv("QWEN_ASR_DTYPE")):
-        kwargs["dtype"] = dtype
-
-    if attn := os.getenv("QWEN_ASR_ATTN_IMPLEMENTATION"):
-        kwargs["attn_implementation"] = attn
-
-    if batch_size := os.getenv("QWEN_ASR_MAX_INFERENCE_BATCH_SIZE"):
-        kwargs["max_inference_batch_size"] = int(batch_size)
-
-    if max_new_tokens := os.getenv("QWEN_ASR_MAX_NEW_TOKENS"):
-        kwargs["max_new_tokens"] = int(max_new_tokens)
-
-    return kwargs
-
-
-def resolve_dtype(value: str | None) -> Any:
-    if not value:
-        return None
-
-    import torch
-
-    mapping = {
-        "bfloat16": torch.bfloat16,
-        "float16": torch.float16,
-        "float32": torch.float32,
+    return {
+        "language": normalized_language,
+        "model_arch": model_arch_to_string(resolved_arch),
+        "model_path": model_path,
+        "options": options,
+        "transcriber": Transcriber(
+            model_path=model_path,
+            model_arch=resolved_arch,
+            options=options or None,
+        ),
     }
 
-    if value not in mapping:
-        raise RuntimeError(f"Unsupported dtype: {value}")
 
-    return mapping[value]
+def resolve_model_for_language(
+    language: str, requested_arch: ModelArch | None
+) -> tuple[str, ModelArch]:
+    try:
+        return get_model_for_language(language, requested_arch)
+    except ValueError:
+        if requested_arch is None:
+            raise
+
+        logger.warning(
+            "Moonshine arch %s is not available for language=%s, falling back to that language's default model",
+            model_arch_to_string(requested_arch),
+            language,
+        )
+        return get_model_for_language(language, None)
 
 
-def asr_model_name() -> str:
-    return os.getenv("QWEN_ASR_MODEL", "Qwen/Qwen3-ASR-1.7B")
+def transcriber_options(language: str) -> dict[str, Any]:
+    options: dict[str, Any] = {}
+    max_tokens_per_second = configured_max_tokens_per_second(language)
+
+    if max_tokens_per_second is not None:
+        options["max_tokens_per_second"] = max_tokens_per_second
+
+    return options
+
+
+def configured_max_tokens_per_second(language: str) -> float | None:
+    configured = env("MOONSHINE_MAX_TOKENS_PER_SECOND", "QWEN_ASR_MAX_TOKENS_PER_SECOND")
+
+    if configured:
+        return float(configured)
+
+    if language not in {"en", "es"}:
+        return DEFAULT_NON_LATIN_MAX_TOKENS_PER_SECOND
+
+    return None
+
+
+def configured_model_arch() -> ModelArch | None:
+    raw_value = env("MOONSHINE_MODEL_ARCH")
+
+    if not raw_value:
+        return None
+
+    normalized = raw_value.strip().lower()
+
+    try:
+        if normalized.isdigit():
+            return ModelArch(int(normalized))
+
+        return string_to_model_arch(normalized)
+    except Exception as exc:
+        raise RuntimeError(f"Unsupported Moonshine model arch: {raw_value}") from exc
+
+
+def configured_model_arch_name() -> str | None:
+    model_arch = configured_model_arch()
+    return None if model_arch is None else model_arch_to_string(model_arch)
 
 
 def asr_language() -> str | None:
-    value = os.getenv("QWEN_ASR_LANGUAGE")
-    return normalize_asr_language(value)
+    value = env("MOONSHINE_LANGUAGE", "QWEN_ASR_LANGUAGE")
+    return normalize_asr_language(value) if value else None
 
 
 def write_temp_file(payload: bytes, suffix: str) -> str:
@@ -231,14 +324,26 @@ def file_suffix(filename: str | None, content_type: str | None) -> str:
 def maybe_convert_to_wav(path: str, content_type: str | None) -> tuple[str, dict[str, Any]]:
     suffix = Path(path).suffix.lower()
 
-    if suffix == ".wav":
-        return path, {"converted": False, "ffmpeg_used": False}
+    if suffix == ".wav" and wav_matches_target(path):
+        return path, {
+            "converted": False,
+            "ffmpeg_used": False,
+            "reason": "already_normalized",
+        }
 
     ffmpeg = shutil.which("ffmpeg")
 
     if ffmpeg is None:
-        logger.warning("ffmpeg not found, passing original audio through suffix=%s path=%s", suffix, path)
-        return path, {"converted": False, "ffmpeg_used": False}
+        logger.warning(
+            "ffmpeg not found, passing original audio through suffix=%s path=%s",
+            suffix,
+            path,
+        )
+        return path, {
+            "converted": False,
+            "ffmpeg_used": False,
+            "reason": "ffmpeg_unavailable",
+        }
 
     with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as output_file:
         output_path = output_file.name
@@ -262,7 +367,11 @@ def maybe_convert_to_wav(path: str, content_type: str | None) -> tuple[str, dict
             text=True,
         )
 
-        return output_path, {"converted": True, "ffmpeg_used": True}
+        return output_path, {
+            "converted": True,
+            "ffmpeg_used": True,
+            "reason": conversion_reason(suffix),
+        }
     except subprocess.CalledProcessError as exc:
         logger.error(
             "ffmpeg conversion failed path=%s stderr=%s",
@@ -270,7 +379,11 @@ def maybe_convert_to_wav(path: str, content_type: str | None) -> tuple[str, dict
             truncate_text(exc.stderr),
         )
         Path(output_path).unlink(missing_ok=True)
-        return path, {"converted": False, "ffmpeg_used": True}
+        return path, {
+            "converted": False,
+            "ffmpeg_used": True,
+            "reason": "ffmpeg_failed",
+        }
 
 
 def normalize_content_type(content_type: str | None) -> str | None:
@@ -290,36 +403,91 @@ def ffmpeg_input_args(content_type: str | None, suffix: str) -> list[str]:
     return []
 
 
-def transcription_text(result: Any) -> str:
-    item = result[0] if isinstance(result, list) else result
+def transcript_segments(transcript: Any) -> list[dict[str, Any]]:
+    segments: list[dict[str, Any]] = []
 
-    if isinstance(item, dict):
-        value = item.get("text")
-    else:
-        value = getattr(item, "text", None)
+    for line in getattr(transcript, "lines", []):
+        text = getattr(line, "text", "").strip()
 
-    return value or ""
+        if not text:
+            continue
+
+        segments.append(
+            {
+                "text": text,
+                "start_time": round(getattr(line, "start_time", 0.0), 3),
+                "duration": round(getattr(line, "duration", 0.0), 3),
+                "is_complete": bool(getattr(line, "is_complete", True)),
+            }
+        )
+
+    return segments
 
 
-def transcription_language(result: Any) -> str | None:
-    item = result[0] if isinstance(result, list) else result
+def audio_debug_info(path: str) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "suffix": Path(path).suffix.lower(),
+        "size_bytes": Path(path).stat().st_size if Path(path).exists() else None,
+    }
 
-    if isinstance(item, dict):
-        return item.get("language")
+    if payload["suffix"] != ".wav":
+        return payload
 
-    return getattr(item, "language", None)
+    try:
+        with wave.open(path, "rb") as wav_file:
+            frames = wav_file.getnframes()
+            sample_rate = wav_file.getframerate()
+            payload.update(
+                {
+                    "channels": wav_file.getnchannels(),
+                    "compression": wav_file.getcomptype(),
+                    "duration_ms": round((frames / sample_rate) * 1000) if sample_rate else None,
+                    "frames": frames,
+                    "sample_rate": sample_rate,
+                    "sample_width_bytes": wav_file.getsampwidth(),
+                }
+            )
+    except wave.Error as exc:
+        payload["error"] = str(exc)
+
+    return payload
 
 
-def normalize_asr_language(language: str | None) -> str | None:
+def wav_matches_target(path: str) -> bool:
+    info = audio_debug_info(path)
+
+    return (
+        info.get("channels") == 1
+        and info.get("compression") == "NONE"
+        and info.get("sample_rate") == 16000
+        and info.get("sample_width_bytes") == 2
+    )
+
+
+def conversion_reason(suffix: str) -> str:
+    if suffix == ".wav":
+        return "wav_needs_normalization"
+
+    return "container_transcode"
+
+
+def normalize_asr_language(language: str | None) -> str:
     if not language:
-        return None
+        return "en"
 
     value = language.strip()
 
     if not value:
-        return None
+        return "en"
 
-    return LANGUAGE_ALIASES.get(value.lower(), value)
+    normalized = LANGUAGE_ALIASES.get(value.lower(), value.lower())
+
+    if normalized not in supported_languages():
+        raise RuntimeError(
+            f"Moonshine does not support language {language!r}. Supported languages: {supported_languages()}"
+        )
+
+    return normalized
 
 
 def model_loaded() -> bool:
@@ -367,7 +535,8 @@ def truncate_text(value: str | None, max_chars: int = 400) -> str:
     return value[:max_chars] + "..."
 
 
-if os.getenv("QWEN_ASR_EAGER_LOAD") == "true":
+if env("MOONSHINE_EAGER_LOAD", "QWEN_ASR_EAGER_LOAD") == "true":
+
     @app.on_event("startup")
     def eager_load_model() -> None:
-        get_asr_model()
+        get_asr_model(asr_language() or "en")

@@ -2,6 +2,7 @@ defmodule Kebin.Meetings.MeetingServer do
   @moduledoc false
 
   use GenServer
+  require Logger
 
   alias Kebin.Inference
   alias Kebin.Meetings
@@ -52,11 +53,23 @@ defmodule Kebin.Meetings.MeetingServer do
     if state.meeting.status == "ended" do
       {:reply, {:error, :meeting_ended}, state}
     else
+      Logger.info(
+        "ASR chunk received meeting_id=#{state.meeting.id} bytes=#{byte_size(payload)} duration_ms=#{meta_value(meta, "duration_ms")} sample_rate=#{meta_value(meta, "sample_rate")} chunk_index=#{meta_value(meta, "chunk_index")} rms=#{meta_value(meta, "rms_level")} peak=#{meta_value(meta, "peak_level")}"
+      )
+
       case Inference.transcribe_chunk(state.meeting, payload, meta) do
         nil ->
+          Logger.info(
+            "ASR chunk ignored meeting_id=#{state.meeting.id} chunk_index=#{meta_value(meta, "chunk_index")}"
+          )
+
           {:reply, :ignored, state}
 
         text ->
+          Logger.info(
+            "ASR transcript accepted meeting_id=#{state.meeting.id} chunk_index=#{meta_value(meta, "chunk_index")} text_len=#{String.length(text)} preview=#{inspect(truncate_text(text))}"
+          )
+
           {segment, meeting} = append_transcript_segment(state.meeting, text, meta)
           new_state = %{state | meeting: meeting}
           maybe_translate_segment_async(self(), meeting, segment)
@@ -348,9 +361,27 @@ defmodule Kebin.Meetings.MeetingServer do
   end
 
   defp log_inference_failure(kind, reason) do
-    require Logger
     Logger.error("#{kind} failed: #{reason}")
   end
+
+  defp meta_value(meta, key) when is_map(meta) do
+    case key do
+      "chunk_index" -> Map.get(meta, "chunk_index") || Map.get(meta, :chunk_index)
+      "duration_ms" -> Map.get(meta, "duration_ms") || Map.get(meta, :duration_ms)
+      "peak_level" -> Map.get(meta, "peak_level") || Map.get(meta, :peak_level)
+      "rms_level" -> Map.get(meta, "rms_level") || Map.get(meta, :rms_level)
+      "sample_rate" -> Map.get(meta, "sample_rate") || Map.get(meta, :sample_rate)
+      _other -> nil
+    end
+  end
+
+  defp truncate_text(text, max_length \\ 80)
+
+  defp truncate_text(text, max_length) when is_binary(text) and byte_size(text) > max_length do
+    String.slice(text, 0, max_length) <> "..."
+  end
+
+  defp truncate_text(text, _max_length), do: text
 
   defp fallback_summary_title("ko", _mode), do: "한국어 요약"
   defp fallback_summary_title(_language, _mode), do: "Meeting Summary"

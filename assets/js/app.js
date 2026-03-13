@@ -26,6 +26,16 @@ import {hooks as colocatedHooks} from "phoenix-colocated/kebin"
 import topbar from "../vendor/topbar"
 
 const csrfToken = document.querySelector("meta[name='csrf-token']").getAttribute("content")
+const SILENCE_GATE = {
+  activeLevel: 0.02,
+  activeRatioMin: 0.015,
+  peakMin: 0.06,
+  rmsMin: 0.012,
+}
+const DEFAULT_TUNING = {
+  inputGain: 1,
+  noiseGate: 50,
+}
 
 const MeetingPublisher = {
   mounted() {
@@ -40,19 +50,34 @@ const MeetingPublisher = {
     this.isCapturing = false
     this.channel = null
     this.socketConnection = null
-    this.chunkDurationMs = 1800
+    this.chunkDurationMs = parseChunkDuration(this.el.dataset.chunkDurationMs)
+    this.chunkIndex = 0
+    this.storageKey = `kebin:publisher-tuning:${this.el.dataset.meetingId}`
+    this.tuning = loadTuning(this.storageKey)
     this.toggleButton = this.el.querySelector("[data-action='toggle-capture']")
     this.label = this.el.querySelector("[data-role='capture-label']")
+    this.boostInput = null
+    this.gateInput = null
+    this.boostValue = null
+    this.gateValue = null
+    this.tuningSummary = null
+    this.resetTuningButton = null
 
     this.toggleCapture = this.toggleCapture.bind(this)
     this.startCapture = this.startCapture.bind(this)
     this.pauseCapture = this.pauseCapture.bind(this)
+    this.handleTuningChange = this.handleTuningChange.bind(this)
+    this.handleResetTuning = this.handleResetTuning.bind(this)
 
     this.toggleButton?.addEventListener("click", this.toggleCapture)
+    this.bindTuningControls()
+    this.syncTuningControls()
     this.syncState()
   },
 
   updated() {
+    this.bindTuningControls()
+    this.syncTuningControls()
     this.syncState()
   },
 
@@ -164,18 +189,71 @@ const MeetingPublisher = {
   flushAudioChunk() {
     if (!this.channel || !this.audioContext || this.capturedFrames === 0) return
 
-    const samples = mergeAudioChunks(this.audioChunks, this.capturedFrames)
+    const rawSamples = mergeAudioChunks(this.audioChunks, this.capturedFrames)
+    const tuning = this.tuning || DEFAULT_TUNING
+    const samples = applyInputGain(rawSamples, tuning.inputGain)
+    const levels = sampleLevels(samples, silenceGateFor(tuning.noiseGate))
     const wav = encodeWav(samples, this.audioContext.sampleRate)
     const durationMs = Math.round((samples.length / this.audioContext.sampleRate) * 1000)
+    const chunkIndex = this.chunkIndex + 1
+    const debugPayload = {
+      active_ratio: roundMetric(levels.activeRatio),
+      bytes: wav.byteLength,
+      chunk_index: chunkIndex,
+      duration_ms: durationMs,
+      frame_count: samples.length,
+      input_gain: roundMetric(tuning.inputGain),
+      noise_gate: tuning.noiseGate,
+      peak_level: roundMetric(levels.peak),
+      rms_level: roundMetric(levels.rms),
+      sample_rate: Math.round(this.audioContext.sampleRate),
+    }
 
     this.audioChunks = []
     this.capturedFrames = 0
+    this.chunkIndex = chunkIndex
+
+    this.pushEvent("publisher_debug", {
+      ...debugPayload,
+      stage: "captured",
+      message: "Chunk queued for transcription.",
+    })
+
+    if (shouldSkipSilentChunk(levels, tuning.noiseGate)) {
+      this.pushEvent("publisher_debug", {
+        ...debugPayload,
+        stage: "skipped_silence",
+        message: "Chunk skipped before ASR because the mic input stayed below the speech gate.",
+      })
+
+      return
+    }
 
     this.channel.push("audio_chunk", {
       payload: arrayBufferToBase64(wav),
       mime_type: "audio/wav",
-      duration_ms: durationMs,
+      ...debugPayload,
     })
+      .receive("ok", response => {
+        const message = response?.ignored
+          ? "Chunk was ignored by the backend."
+          : `Transcript segment ${response?.sequence || "?"} accepted.`
+
+        this.pushEvent("publisher_debug", {
+          ...debugPayload,
+          stage: response?.ignored ? "ignored" : "transcribed",
+          message,
+          text: response?.text || "",
+        })
+      })
+      .receive("error", ({reason}) => {
+        this.pushEvent("publisher_debug", {
+          ...debugPayload,
+          stage: "error",
+          message: "ASR request failed.",
+          reason,
+        })
+      })
   },
 
   pauseCapture() {
@@ -234,11 +312,63 @@ const MeetingPublisher = {
     this.audioChunks = []
     this.capturedFrames = 0
     this.isCapturing = false
+    this.chunkIndex = 0
   },
 
   teardown() {
     this.pauseCapture()
     this.toggleButton?.removeEventListener("click", this.toggleCapture)
+    this.unbindTuningControls()
+  },
+
+  bindTuningControls() {
+    this.unbindTuningControls()
+    this.boostInput = this.el.querySelector("[data-role='boost-input']")
+    this.gateInput = this.el.querySelector("[data-role='gate-input']")
+    this.boostValue = this.el.querySelector("[data-role='boost-value']")
+    this.gateValue = this.el.querySelector("[data-role='gate-value']")
+    this.tuningSummary = this.el.querySelector("[data-role='tuning-summary']")
+    this.resetTuningButton = this.el.querySelector("[data-action='reset-tuning']")
+
+    this.boostInput?.addEventListener("input", this.handleTuningChange)
+    this.gateInput?.addEventListener("input", this.handleTuningChange)
+    this.resetTuningButton?.addEventListener("click", this.handleResetTuning)
+  },
+
+  unbindTuningControls() {
+    this.boostInput?.removeEventListener("input", this.handleTuningChange)
+    this.gateInput?.removeEventListener("input", this.handleTuningChange)
+    this.resetTuningButton?.removeEventListener("click", this.handleResetTuning)
+  },
+
+  handleTuningChange() {
+    this.tuning = {
+      inputGain: parseInputGain(this.boostInput?.value),
+      noiseGate: parseNoiseGate(this.gateInput?.value),
+    }
+
+    persistTuning(this.storageKey, this.tuning)
+    this.syncTuningControls()
+  },
+
+  handleResetTuning(event) {
+    event.preventDefault()
+    this.tuning = {...DEFAULT_TUNING}
+    persistTuning(this.storageKey, this.tuning)
+    this.syncTuningControls()
+  },
+
+  syncTuningControls() {
+    const tuning = this.tuning || DEFAULT_TUNING
+
+    if (this.boostInput) this.boostInput.value = tuning.inputGain.toFixed(1)
+    if (this.gateInput) this.gateInput.value = String(tuning.noiseGate)
+    if (this.boostValue) this.boostValue.textContent = `${tuning.inputGain.toFixed(1)}x`
+    if (this.gateValue) this.gateValue.textContent = noiseGateLabel(tuning.noiseGate)
+
+    if (this.tuningSummary) {
+      this.tuningSummary.textContent = `Boost ${tuning.inputGain.toFixed(1)}x · Gate ${noiseGateLabel(tuning.noiseGate)}`
+    }
   },
 }
 
@@ -298,6 +428,122 @@ function arrayBufferToBase64(buffer) {
   })
 
   return btoa(binary)
+}
+
+function parseChunkDuration(rawValue) {
+  const parsed = Number.parseInt(rawValue || "", 10)
+  return Number.isFinite(parsed) && parsed >= 1800 ? parsed : 5400
+}
+
+function sampleLevels(samples, gate) {
+  if (samples.length === 0) {
+    return {activeRatio: 0, peak: 0, rms: 0}
+  }
+
+  let activeFrames = 0
+  let peak = 0
+  let sumSquares = 0
+
+  for (let index = 0; index < samples.length; index += 1) {
+    const value = samples[index]
+    const magnitude = Math.abs(value)
+
+    if (magnitude >= gate.activeLevel) activeFrames += 1
+    if (magnitude > peak) peak = magnitude
+    sumSquares += value * value
+  }
+
+  return {
+    activeRatio: activeFrames / samples.length,
+    peak,
+    rms: Math.sqrt(sumSquares / samples.length),
+  }
+}
+
+function shouldSkipSilentChunk(levels, noiseGate) {
+  const gate = silenceGateFor(noiseGate)
+  const quietByLevel = levels.rms < gate.rmsMin && levels.peak < gate.peakMin
+  const quietByActivity = levels.activeRatio < gate.activeRatioMin && levels.rms < (gate.rmsMin * 1.5)
+
+  return quietByLevel || quietByActivity
+}
+
+function silenceGateFor(noiseGate) {
+  const offset = (parseNoiseGate(noiseGate) - DEFAULT_TUNING.noiseGate) / 50
+  const factor = clampNumber(1 + (offset * 0.7), 0.45, 1.7)
+
+  return {
+    activeLevel: SILENCE_GATE.activeLevel * factor,
+    activeRatioMin: SILENCE_GATE.activeRatioMin * factor,
+    peakMin: SILENCE_GATE.peakMin * factor,
+    rmsMin: SILENCE_GATE.rmsMin * factor,
+  }
+}
+
+function applyInputGain(samples, inputGain) {
+  const gain = parseInputGain(inputGain)
+
+  if (gain === 1) return samples
+
+  const amplified = new Float32Array(samples.length)
+
+  for (let index = 0; index < samples.length; index += 1) {
+    amplified[index] = clampNumber(samples[index] * gain, -1, 1)
+  }
+
+  return amplified
+}
+
+function parseInputGain(rawValue) {
+  const parsed = Number.parseFloat(rawValue || "")
+  if (!Number.isFinite(parsed)) return DEFAULT_TUNING.inputGain
+  return clampNumber(Math.round(parsed * 10) / 10, 1, 3)
+}
+
+function parseNoiseGate(rawValue) {
+  const parsed = Number.parseInt(rawValue || "", 10)
+  if (!Number.isFinite(parsed)) return DEFAULT_TUNING.noiseGate
+  return clampNumber(parsed, 0, 100)
+}
+
+function noiseGateLabel(noiseGate) {
+  const value = parseNoiseGate(noiseGate)
+
+  if (value <= 25) return "Open"
+  if (value <= 45) return "Soft"
+  if (value <= 65) return "Normal"
+  if (value <= 85) return "Firm"
+  return "Strict"
+}
+
+function loadTuning(storageKey) {
+  try {
+    const raw = window.localStorage.getItem(storageKey)
+    if (!raw) return {...DEFAULT_TUNING}
+
+    const parsed = JSON.parse(raw)
+    return {
+      inputGain: parseInputGain(parsed.inputGain),
+      noiseGate: parseNoiseGate(parsed.noiseGate),
+    }
+  } catch (_error) {
+    return {...DEFAULT_TUNING}
+  }
+}
+
+function persistTuning(storageKey, tuning) {
+  try {
+    window.localStorage.setItem(storageKey, JSON.stringify(tuning))
+  } catch (_error) {
+  }
+}
+
+function clampNumber(value, min, max) {
+  return Math.min(max, Math.max(min, value))
+}
+
+function roundMetric(value) {
+  return Math.round(value * 10000) / 10000
 }
 
 const CopyMeetingId = {

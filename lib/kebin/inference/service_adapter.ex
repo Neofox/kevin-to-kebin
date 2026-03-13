@@ -1,7 +1,14 @@
 defmodule Kebin.Inference.ServiceAdapter do
-  @moduledoc false
+  @moduledoc """
+  Inference adapter for the local model services used by Kebin.
+
+  ASR goes through the Moonshine-backed HTTP service.
+  Translation and summaries use the OpenAI-compatible chat endpoint.
+  TTS goes through the Qwen-backed voice cloning service.
+  """
 
   @behaviour Kebin.Inference.Adapter
+  require Logger
 
   alias Kebin.Inference.HttpClient
   alias Kebin.Meetings.Store
@@ -18,20 +25,27 @@ defmodule Kebin.Inference.ServiceAdapter do
     if byte_size(payload) < asr_config()[:min_bytes] do
       nil
     else
-      fields =
-        [
-          multipart_field("audio", payload, audio_file_name(meta), mime_type(meta)),
-          {"meeting_id", meeting.id},
-          {"duration_ms", to_string(duration_ms(meta))}
-        ]
-        |> maybe_put_form_field("language", meeting_asr_language(meeting))
+      Logger.info(
+        "ASR request meeting_id=#{meeting.id} bytes=#{byte_size(payload)} duration_ms=#{duration_ms(meta)} mime_type=#{mime_type(meta)} sample_rate=#{meta_value(meta, "sample_rate")} chunk_index=#{meta_value(meta, "chunk_index")} rms=#{meta_value(meta, "rms_level")} peak=#{meta_value(meta, "peak_level")} language=#{meeting_asr_language(meeting)}"
+      )
 
       body =
-        HttpClient.post_multipart!(asr_config(), asr_config()[:path], fields)
+        HttpClient.post_multipart!(
+          asr_config(),
+          asr_config()[:path],
+          moonshine_request_fields(meeting, payload, meta)
+        )
 
-      body
-      |> transcription_text()
-      |> blank_to_nil()
+      text =
+        body
+        |> moonshine_transcription_text!()
+        |> blank_to_nil()
+
+      Logger.info(
+        "ASR response meeting_id=#{meeting.id} text_len=#{if(text, do: String.length(text), else: 0)} detected_language=#{moonshine_language(body)} preview=#{inspect(truncate_text(text))} debug=#{inspect(moonshine_debug(body))}"
+      )
+
+      text
     end
   end
 
@@ -207,15 +221,39 @@ defmodule Kebin.Inference.ServiceAdapter do
     end)
   end
 
-  defp transcription_text(%{"text" => text}) when is_binary(text), do: text
+  defp moonshine_request_fields(meeting, payload, meta) do
+    [
+      multipart_field("audio", payload, audio_file_name(meta), mime_type(meta)),
+      {"meeting_id", meeting.id},
+      {"duration_ms", to_string(duration_ms(meta))}
+    ]
+    |> maybe_put_form_field("language", meeting_asr_language(meeting))
+  end
 
-  defp transcription_text(%{"segments" => [%{"text" => text} | _rest]}) when is_binary(text),
-    do: text
+  defp moonshine_transcription_text!(%{"text" => text}) when is_binary(text), do: text
 
-  defp transcription_text(_body), do: nil
+  defp moonshine_transcription_text!(body) do
+    raise "moonshine response missing text: #{inspect(truncate_body(body))}"
+  end
+
+  defp moonshine_language(%{"language" => language}) when is_binary(language), do: language
+  defp moonshine_language(_body), do: nil
+
+  defp moonshine_debug(%{"debug" => debug}) when is_map(debug), do: debug
+  defp moonshine_debug(_body), do: nil
 
   defp duration_ms(meta) do
     meta["duration_ms"] || meta[:duration_ms] || 0
+  end
+
+  defp meta_value(meta, key) when is_map(meta) do
+    case key do
+      "chunk_index" -> meta["chunk_index"] || meta[:chunk_index]
+      "peak_level" -> meta["peak_level"] || meta[:peak_level]
+      "rms_level" -> meta["rms_level"] || meta[:rms_level]
+      "sample_rate" -> meta["sample_rate"] || meta[:sample_rate]
+      _other -> nil
+    end
   end
 
   defp audio_file_name(meta) do
@@ -328,6 +366,16 @@ defmodule Kebin.Inference.ServiceAdapter do
     body
     |> inspect(limit: 20, printable_limit: 500)
   end
+
+  defp truncate_text(text, max_length \\ 80)
+
+  defp truncate_text(nil, _max_length), do: nil
+
+  defp truncate_text(text, max_length) when is_binary(text) and byte_size(text) > max_length do
+    String.slice(text, 0, max_length) <> "..."
+  end
+
+  defp truncate_text(text, _max_length), do: text
 
   defp strip_think_tags(content) do
     Regex.replace(~r/<think>.*?<\/think>/su, content, "")

@@ -29,15 +29,21 @@ defmodule KebinWeb.MeetingAudioChannel do
   def handle_in("audio_chunk", %{"payload" => encoded_payload} = payload, socket) do
     with client_id when not is_nil(client_id) <- socket.assigns[:client_id],
          {:ok, binary} <- Base.decode64(encoded_payload),
-         {:ok, _segment} <-
+         {:ok, segment} <-
            Meetings.ingest_audio_chunk(socket.assigns.meeting_id, binary, payload) do
-      {:reply, :ok, socket}
+      {:reply,
+       {:ok,
+        %{
+          segment_id: segment.id,
+          sequence: segment.sequence,
+          text: segment.text
+        }}, socket}
     else
       nil ->
         {:reply, {:error, %{reason: "publisher_not_claimed"}}, socket}
 
       :ignored ->
-        {:reply, :ok, socket}
+        {:reply, {:ok, %{ignored: true}}, socket}
 
       {:error, reason} ->
         {:reply, {:error, %{reason: inspect(reason)}}, socket}

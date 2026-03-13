@@ -14,6 +14,11 @@ defmodule KebinWeb.MeetingLiveTest do
     assert html =~ "Finish Meet"
     assert html =~ meeting.id
     assert html =~ "Speech recognition language"
+    assert html =~ "ASR debug"
+    assert html =~ "Capture window"
+    assert html =~ "Live tuning"
+    assert html =~ "Mic boost"
+    assert html =~ "Noise gate"
     assert html =~ "Korean"
   end
 

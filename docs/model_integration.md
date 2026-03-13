@@ -8,7 +8,7 @@ It is off by default. The mock adapter remains the default so tests and local UI
 The three model choices do not share one serving interface:
 
 - Your MLX LLM is best served from LM Studio behind its local OpenAI-compatible chat API.
-- `Qwen/Qwen3-ASR` is a Gradio app around a Python ASR pipeline.
+- Moonshine Voice is a Python ASR library optimized for live speech transcription.
 - `Qwen/Qwen3-TTS` is a Gradio app around a Python TTS and voice-cloning pipeline.
 
 Trying to load all of that directly inside Phoenix request handlers would be fragile and slow. The stable shape is:
@@ -101,9 +101,14 @@ or
 
 Suggested implementation:
 
-- Run the Qwen ASR model in `python_gateway/asr_service/`.
+- Run the Moonshine ASR service in `python_gateway/asr_service/`.
 - Expose a thin HTTP endpoint that accepts audio uploads and returns normalized JSON in the format above.
 - If you want better accuracy, buffer multiple recorder chunks before inference instead of transcribing every 1.8s fragment.
+
+Moonshine note:
+
+- English models are MIT-licensed.
+- Non-English models, including Korean, use the Moonshine Community License.
 
 ### TTS service
 

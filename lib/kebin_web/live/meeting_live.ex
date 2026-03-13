@@ -17,6 +17,8 @@ defmodule KebinWeb.MeetingLive do
         publisher_status: "idle",
         publisher_message: "Ready to start local transcription.",
         publisher_client_id: unique_client_id(),
+        publisher_debug_events: [],
+        publisher_chunk_duration_ms: publisher_chunk_duration_ms(),
         publisher_key: nil,
         publisher?: false,
         summary_loading: false,
@@ -61,6 +63,15 @@ defmodule KebinWeb.MeetingLive do
   @impl true
   def handle_event("publisher_status", %{"state" => state, "message" => message}, socket) do
     {:noreply, assign(socket, publisher_status: state, publisher_message: message)}
+  end
+
+  def handle_event("publisher_debug", params, socket) do
+    entry = normalize_publisher_debug(params)
+
+    {:noreply,
+     update(socket, :publisher_debug_events, fn events ->
+       [entry | events] |> Enum.take(8)
+     end)}
   end
 
   def handle_event("request_summary", _params, socket) do
@@ -233,6 +244,7 @@ defmodule KebinWeb.MeetingLive do
                   <div
                     id="publisher-hook"
                     phx-hook="MeetingPublisher"
+                    data-chunk-duration-ms={@publisher_chunk_duration_ms}
                     data-is-publisher={to_string(@publisher?)}
                     data-publisher-key={@publisher_key || ""}
                     data-client-id={@publisher_client_id}
@@ -256,6 +268,79 @@ defmodule KebinWeb.MeetingLive do
                         {capture_label(@publisher?, @meeting.status, @publisher_status)}
                       </span>
                     </button>
+
+                    <div
+                      :if={@publisher?}
+                      class="mt-5 rounded-[1.3rem] border border-stone-900/10 bg-white/80 p-4 shadow-[0_10px_40px_rgba(28,25,23,0.08)]"
+                    >
+                      <div class="flex items-center justify-between gap-3">
+                        <div>
+                          <p class="text-xs font-semibold uppercase tracking-[0.2em] text-stone-500">
+                            Live tuning
+                          </p>
+                          <p
+                            data-role="tuning-summary"
+                            class="mt-1 text-sm font-medium text-stone-800"
+                          >
+                            Boost 1.0x · Gate Normal
+                          </p>
+                        </div>
+
+                        <button
+                          type="button"
+                          data-action="reset-tuning"
+                          class="rounded-full border border-stone-900/10 px-3 py-1.5 text-xs font-semibold uppercase tracking-[0.16em] text-stone-600 transition hover:border-stone-900/20 hover:text-stone-900"
+                        >
+                          Reset
+                        </button>
+                      </div>
+
+                      <div class="mt-4 grid gap-4">
+                        <label class="space-y-2" for="publisher-boost">
+                          <div class="flex items-center justify-between gap-3 text-sm text-stone-700">
+                            <span class="font-medium">Mic boost</span>
+                            <span data-role="boost-value" class="font-semibold text-stone-900">
+                              1.0x
+                            </span>
+                          </div>
+                          <input
+                            id="publisher-boost"
+                            data-role="boost-input"
+                            type="range"
+                            min="1"
+                            max="3"
+                            step="0.1"
+                            value="1"
+                            class="h-2 w-full cursor-pointer appearance-none rounded-full bg-stone-200 accent-stone-900"
+                          />
+                          <p class="text-xs leading-5 text-stone-500">
+                            Raise this when speakers are faint. Too much boost will also lift room noise.
+                          </p>
+                        </label>
+
+                        <label class="space-y-2" for="publisher-gate">
+                          <div class="flex items-center justify-between gap-3 text-sm text-stone-700">
+                            <span class="font-medium">Noise gate</span>
+                            <span data-role="gate-value" class="font-semibold text-stone-900">
+                              Normal
+                            </span>
+                          </div>
+                          <input
+                            id="publisher-gate"
+                            data-role="gate-input"
+                            type="range"
+                            min="0"
+                            max="100"
+                            step="1"
+                            value="50"
+                            class="h-2 w-full cursor-pointer appearance-none rounded-full bg-stone-200 accent-stone-900"
+                          />
+                          <p class="text-xs leading-5 text-stone-500">
+                            Lower this for quiet voices. Raise it when the room keeps generating ghost words.
+                          </p>
+                        </label>
+                      </div>
+                    </div>
                   </div>
                 </div>
 
@@ -285,6 +370,10 @@ defmodule KebinWeb.MeetingLive do
                   <div class="status-line">
                     <span class="status-label">Replay clips</span>
                     <span class="status-value">{Enum.count(@meeting.tts_artifacts)}</span>
+                  </div>
+                  <div :if={@publisher?} class="status-line">
+                    <span class="status-label">Capture window</span>
+                    <span class="status-value">{format_duration(@publisher_chunk_duration_ms)}</span>
                   </div>
 
                   <.button
@@ -316,6 +405,59 @@ defmodule KebinWeb.MeetingLive do
                     class="mt-6 rounded-[1.3rem] border border-dashed border-stone-900/15 bg-white/70 px-4 py-4 text-sm leading-6 text-stone-600"
                   >
                     Only the publisher can close a live meeting. If the publisher leaves this page, the meeting is archived automatically.
+                  </div>
+
+                  <div
+                    :if={@publisher?}
+                    class="mt-6 rounded-[1.4rem] border border-stone-900/10 bg-stone-950 px-4 py-4 text-stone-50"
+                  >
+                    <div class="flex items-center justify-between gap-3">
+                      <p class="text-xs font-semibold uppercase tracking-[0.24em] text-stone-300">
+                        ASR debug
+                      </p>
+                      <span class="rounded-full bg-white/10 px-3 py-1 text-[11px] font-semibold uppercase tracking-[0.18em] text-stone-200">
+                        Last {Enum.count(@publisher_debug_events)}
+                      </span>
+                    </div>
+
+                    <div class="mt-4 space-y-3">
+                      <article
+                        :for={entry <- @publisher_debug_events}
+                        class="rounded-[1.1rem] border border-white/10 bg-white/5 px-3 py-3"
+                      >
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                          <p class="text-xs font-semibold uppercase tracking-[0.18em] text-stone-200">
+                            Chunk {entry.chunk_index} · {debug_stage_label(entry.stage)}
+                          </p>
+                          <p class="text-[11px] text-stone-400">
+                            {format_duration(entry.duration_ms)} · {entry.sample_rate} Hz · {entry.bytes} B · Boost {format_gain(
+                              entry.input_gain
+                            )} · Gate {format_gate(entry.noise_gate)}
+                          </p>
+                        </div>
+                        <p class="mt-2 text-sm leading-6 text-stone-100">
+                          {debug_message(entry)}
+                        </p>
+                        <p class="mt-2 text-[11px] uppercase tracking-[0.16em] text-stone-400">
+                          RMS {format_audio_level(entry.rms_level)} · Peak {format_audio_level(
+                            entry.peak_level
+                          )} · Active {format_ratio(entry.active_ratio)}
+                        </p>
+                        <p
+                          :if={entry.text}
+                          class="mt-3 rounded-[0.9rem] bg-black/20 px-3 py-2 font-mono text-xs leading-5 text-stone-100"
+                        >
+                          {entry.text}
+                        </p>
+                      </article>
+
+                      <div
+                        :if={@publisher_debug_events == []}
+                        class="rounded-[1rem] border border-dashed border-white/15 px-3 py-3 text-sm leading-6 text-stone-300"
+                      >
+                        Chunk metrics and transcript previews appear here once local capture starts.
+                      </div>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -605,8 +747,56 @@ defmodule KebinWeb.MeetingLive do
   defp runtime_badge(true), do: "summary-chip active"
   defp runtime_badge(false), do: "summary-chip"
 
+  defp debug_stage_label("captured"), do: "queued"
+  defp debug_stage_label("error"), do: "error"
+  defp debug_stage_label("ignored"), do: "ignored"
+  defp debug_stage_label("skipped_silence"), do: "silence-gated"
+  defp debug_stage_label("transcribed"), do: "accepted"
+  defp debug_stage_label(_stage), do: "update"
+
+  defp debug_message(entry) do
+    cond do
+      entry.message not in [nil, ""] and entry.reason not in [nil, ""] ->
+        "#{entry.message} (#{entry.reason})"
+
+      entry.message not in [nil, ""] ->
+        entry.message
+
+      entry.reason not in [nil, ""] ->
+        entry.reason
+
+      true ->
+        "No debug message."
+    end
+  end
+
   defp format_span(started_at_ms, ended_at_ms) do
     "#{format_ms(started_at_ms)} - #{format_ms(ended_at_ms)}"
+  end
+
+  defp format_duration(ms) when is_integer(ms), do: "#{Float.round(ms / 1000, 1)}s"
+  defp format_duration(_ms), do: "-"
+
+  defp format_audio_level(nil), do: "-"
+
+  defp format_audio_level(level) do
+    "#{Float.round(level * 100, 2)}%"
+  end
+
+  defp format_gain(nil), do: "-"
+  defp format_gain(gain), do: "#{Float.round(gain, 1)}x"
+
+  defp format_gate(nil), do: "-"
+  defp format_gate(gate) when gate <= 25, do: "Open"
+  defp format_gate(gate) when gate <= 45, do: "Soft"
+  defp format_gate(gate) when gate <= 65, do: "Normal"
+  defp format_gate(gate) when gate <= 85, do: "Firm"
+  defp format_gate(_gate), do: "Strict"
+
+  defp format_ratio(nil), do: "-"
+
+  defp format_ratio(ratio) do
+    "#{Float.round(ratio * 100, 2)}%"
   end
 
   defp format_ms(ms) do
@@ -618,7 +808,55 @@ defmodule KebinWeb.MeetingLive do
 
   defp blank_to_nil(nil), do: nil
   defp blank_to_nil(""), do: nil
-  defp blank_to_nil(value), do: String.trim(value)
+
+  defp blank_to_nil(value) when is_binary(value),
+    do: if(String.trim(value) == "", do: nil, else: String.trim(value))
+
+  defp normalize_publisher_debug(params) do
+    %{
+      active_ratio: parse_float(params["active_ratio"]),
+      bytes: parse_integer(params["bytes"]),
+      chunk_index: parse_integer(params["chunk_index"]),
+      duration_ms: parse_integer(params["duration_ms"]),
+      frame_count: parse_integer(params["frame_count"]),
+      input_gain: parse_float(params["input_gain"]),
+      message: blank_to_nil(params["message"]),
+      noise_gate: parse_integer(params["noise_gate"]),
+      peak_level: parse_float(params["peak_level"]),
+      reason: blank_to_nil(params["reason"]),
+      rms_level: parse_float(params["rms_level"]),
+      sample_rate: parse_integer(params["sample_rate"]),
+      stage: blank_to_nil(params["stage"]) || "update",
+      text: blank_to_nil(params["text"])
+    }
+  end
+
+  defp parse_integer(nil), do: nil
+  defp parse_integer(value) when is_integer(value), do: value
+
+  defp parse_integer(value) when is_binary(value) do
+    case Integer.parse(value) do
+      {parsed, ""} -> parsed
+      _other -> nil
+    end
+  end
+
+  defp parse_integer(_value), do: nil
+
+  defp parse_float(nil), do: nil
+  defp parse_float(value) when is_float(value), do: value
+  defp parse_float(value) when is_integer(value), do: value / 1
+
+  defp parse_float(value) when is_binary(value) do
+    case Float.parse(value) do
+      {parsed, ""} -> parsed
+      _other -> nil
+    end
+  end
+
+  defp parse_float(_value), do: nil
+
+  defp publisher_chunk_duration_ms, do: 5_400
 
   defp unique_client_id do
     :crypto.strong_rand_bytes(6) |> Base.url_encode64(padding: false)
