@@ -54,6 +54,22 @@ defmodule Kebin.Meetings do
     call_server(meeting_id, {:release_publisher, client_id})
   end
 
+  def track_viewer(meeting_id, client_id, pid \\ self()) do
+    if meeting_exists?(meeting_id) do
+      call_server(meeting_id, {:track_viewer, client_id, pid})
+    else
+      :ok
+    end
+  end
+
+  def untrack_viewer(meeting_id, client_id) do
+    if meeting_exists?(meeting_id) do
+      call_server(meeting_id, {:untrack_viewer, client_id})
+    else
+      :ok
+    end
+  end
+
   def ingest_audio_chunk(meeting_id, payload, meta) do
     call_server(meeting_id, {:ingest_audio, payload, meta}, 15_000)
   end
@@ -80,10 +96,30 @@ defmodule Kebin.Meetings do
   end
 
   def end_meeting_if_publisher(meeting_id, publisher_key) do
-    if publisher?(get_meeting!(meeting_id), publisher_key) do
-      end_meeting(meeting_id)
+    case Store.load_meeting(meeting_id) do
+      nil ->
+        {:error, :not_found}
+
+      meeting ->
+        if publisher?(meeting, publisher_key) do
+          end_meeting(meeting_id)
+        else
+          {:error, :not_publisher}
+        end
+    end
+  end
+
+  def delete_meeting(meeting_id) do
+    meeting = get_meeting!(meeting_id)
+
+    if meeting.status != "ended" do
+      {:error, :meeting_still_live}
     else
-      {:error, :not_publisher}
+      maybe_stop_server(meeting_id)
+      Store.delete_meeting(meeting)
+      Phoenix.PubSub.broadcast(Kebin.PubSub, topic(meeting_id), {:meeting_deleted, meeting_id})
+      broadcast_history()
+      :ok
     end
   end
 
@@ -203,6 +239,19 @@ defmodule Kebin.Meetings do
     meeting_id
     |> ensure_started()
     |> GenServer.call(message, timeout)
+  end
+
+  defp meeting_exists?(meeting_id), do: not is_nil(Store.load_meeting(meeting_id))
+
+  defp maybe_stop_server(meeting_id) do
+    case Registry.lookup(Kebin.MeetingRegistry, meeting_id) do
+      [{pid, _value}] ->
+        DynamicSupervisor.terminate_child(Kebin.MeetingSupervisor, pid)
+        :ok
+
+      [] ->
+        :ok
+    end
   end
 
   defp broadcast_and_refresh(meeting_id, event) do

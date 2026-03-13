@@ -9,6 +9,8 @@ defmodule Kebin.Meetings.MeetingServer do
   alias Kebin.Meetings.Model
   alias Kebin.Meetings.Store
 
+  @meeting_idle_timeout_ms 15_000
+
   def start_link(meeting_id) do
     GenServer.start_link(__MODULE__, meeting_id, name: Meetings.via(meeting_id))
   end
@@ -16,13 +18,28 @@ defmodule Kebin.Meetings.MeetingServer do
   @impl true
   def init(meeting_id) do
     meeting = Store.load_meeting(meeting_id) || raise "unknown meeting #{meeting_id}"
-    {:ok, %{meeting: meeting, publisher_client_id: nil}}
+
+    {:ok,
+     %{
+       meeting: meeting,
+       publisher_client_id: nil,
+       viewer_refs: %{},
+       idle_timer_ref: nil
+     }}
   end
 
   @impl true
   def handle_call(:snapshot, _from, state) do
     {:reply,
      %{meeting: state.meeting, publisher_connected: not is_nil(state.publisher_client_id)}, state}
+  end
+
+  def handle_call({:track_viewer, client_id, pid}, _from, state) do
+    {:reply, :ok, state |> cancel_idle_timer() |> track_viewer(client_id, pid)}
+  end
+
+  def handle_call({:untrack_viewer, client_id}, _from, state) do
+    {:reply, :ok, state |> untrack_viewer(client_id) |> maybe_schedule_idle_timeout()}
   end
 
   def handle_call({:claim_publisher, client_id, publisher_key}, _from, state) do
@@ -129,7 +146,7 @@ defmodule Kebin.Meetings.MeetingServer do
         |> Store.save_meeting()
 
       Meetings.broadcast_meeting(ended_meeting)
-      new_state = %{meeting: ended_meeting, publisher_client_id: nil}
+      new_state = %{state | meeting: ended_meeting, publisher_client_id: nil, idle_timer_ref: nil}
 
       Meetings.broadcast_runtime(ended_meeting.id, %{publisher_connected: false})
       {:reply, {:ok, ended_meeting}, new_state}
@@ -162,6 +179,36 @@ defmodule Kebin.Meetings.MeetingServer do
     end
   end
 
+  def handle_info({:meeting_idle_timeout, meeting_id}, state) do
+    cond do
+      state.meeting.id != meeting_id ->
+        {:noreply, state}
+
+      state.meeting.status != "live" or map_size(state.viewer_refs) > 0 ->
+        {:noreply, %{state | idle_timer_ref: nil}}
+
+      true ->
+        ended_meeting =
+          state.meeting
+          |> Map.merge(%{
+            status: "ended",
+            ended_at: now(),
+            updated_at: now()
+          })
+          |> Store.save_meeting()
+
+        Meetings.broadcast_meeting(ended_meeting)
+        Meetings.broadcast_runtime(ended_meeting.id, %{publisher_connected: false})
+
+        {:noreply,
+         %{state | meeting: ended_meeting, publisher_client_id: nil, idle_timer_ref: nil}}
+    end
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
+    {:noreply, state |> untrack_viewer_by_ref(ref) |> maybe_schedule_idle_timeout()}
+  end
+
   defp append_transcript_segment(meeting, text, meta) do
     duration_ms =
       meta["duration_ms"] ||
@@ -187,17 +234,73 @@ defmodule Kebin.Meetings.MeetingServer do
     {segment, updated}
   end
 
+  defp track_viewer(state, client_id, pid) do
+    state
+    |> untrack_viewer(client_id)
+    |> then(fn state ->
+      ref = Process.monitor(pid)
+      %{state | viewer_refs: Map.put(state.viewer_refs, client_id, {pid, ref})}
+    end)
+  end
+
+  defp untrack_viewer(state, client_id) do
+    case Map.pop(state.viewer_refs, client_id) do
+      {{_pid, ref}, viewer_refs} ->
+        Process.demonitor(ref, [:flush])
+        %{state | viewer_refs: viewer_refs}
+
+      {nil, _viewer_refs} ->
+        state
+    end
+  end
+
+  defp untrack_viewer_by_ref(state, ref) do
+    case Enum.find(state.viewer_refs, fn {_client_id, {_pid, monitor_ref}} ->
+           monitor_ref == ref
+         end) do
+      {client_id, _entry} -> untrack_viewer(state, client_id)
+      nil -> state
+    end
+  end
+
+  defp maybe_schedule_idle_timeout(state) do
+    cond do
+      state.meeting.status != "live" ->
+        cancel_idle_timer(state)
+
+      map_size(state.viewer_refs) > 0 ->
+        cancel_idle_timer(state)
+
+      state.idle_timer_ref ->
+        state
+
+      true ->
+        timer_ref =
+          Process.send_after(
+            self(),
+            {:meeting_idle_timeout, state.meeting.id},
+            meeting_idle_timeout_ms()
+          )
+
+        %{state | idle_timer_ref: timer_ref}
+    end
+  end
+
+  defp cancel_idle_timer(%{idle_timer_ref: nil} = state), do: state
+
+  defp cancel_idle_timer(state) do
+    Process.cancel_timer(state.idle_timer_ref)
+    %{state | idle_timer_ref: nil}
+  end
+
   defp build_summaries(meeting, segment_ids, languages, mode) do
     source_segments = selected_segments(meeting, segment_ids)
-
-    {jobs, summaries} =
-      Enum.map(languages, &build_summary(meeting, source_segments, &1, mode))
-      |> Enum.unzip()
+    {jobs, summaries} = build_summary_batch(meeting, source_segments, languages, mode)
 
     updated =
       meeting
       |> Map.update!(:jobs, &(&1 ++ jobs))
-      |> Map.update!(:summaries, &(&1 ++ summaries))
+      |> Map.update!(:summaries, &replace_summaries(&1, summaries))
       |> Map.put(:updated_at, now())
       |> Store.save_meeting()
 
@@ -239,6 +342,14 @@ defmodule Kebin.Meetings.MeetingServer do
       |> Store.save_meeting()
 
     {updated, completed_job, artifact}
+  end
+
+  defp replace_summaries(existing, new_summaries) do
+    Enum.reject(existing, fn summary ->
+      Enum.any?(new_summaries, fn new_summary ->
+        summary.language == new_summary.language and summary.mode == new_summary.mode
+      end)
+    end) ++ new_summaries
   end
 
   defp selected_segments(meeting, []), do: meeting.transcript_segments
@@ -307,8 +418,8 @@ defmodule Kebin.Meetings.MeetingServer do
     end
   end
 
-  defp safe_summarize(meeting, source_segments, language, mode) do
-    {:ok, Inference.summarize(meeting, source_segments, language, mode)}
+  defp safe_summarize_many(meeting, source_segments, languages, mode) do
+    {:ok, Inference.summarize_many(meeting, source_segments, languages, mode)}
   rescue
     error ->
       log_inference_failure("summary", Exception.message(error))
@@ -331,37 +442,86 @@ defmodule Kebin.Meetings.MeetingServer do
       :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
-  defp build_summary(meeting, source_segments, language, mode) do
-    job =
-      meeting.id
-      |> Model.new_job("summary")
-      |> Model.update_job(%{status: "running"})
-
+  defp build_summary_batch(meeting, source_segments, languages, mode) do
+    requested_languages = Enum.uniq(languages)
     source_segment_ids = Enum.map(source_segments, & &1.id)
 
-    {title, text, job_updates} =
-      case safe_summarize(meeting, source_segments, language, mode) do
-        {:ok, result} ->
-          {result.title, result.text, %{status: "completed"}}
+    jobs_by_language =
+      Map.new(requested_languages, fn language ->
+        job =
+          meeting.id
+          |> Model.new_job("summary")
+          |> Model.update_job(%{status: "running"})
 
-        {:error, reason} ->
-          {fallback_summary_title(language, mode),
-           fallback_summary_text(source_segments, language),
-           %{status: "failed", error: inspect(reason)}}
-      end
+        {language, job}
+      end)
 
-    summary =
-      Model.new_summary(meeting.id, language, mode, source_segment_ids, title, text)
+    case safe_summarize_many(meeting, source_segments, requested_languages, mode) do
+      {:ok, results} ->
+        summaries_by_language = Map.new(results, &{&1.language, &1})
 
-    completed_job =
-      job
-      |> Model.update_job(Map.put(job_updates, :output_artifact_id, summary.id))
+        requested_languages
+        |> Enum.map(fn language ->
+          result =
+            Map.get(summaries_by_language, language, %{
+              language: language,
+              title: fallback_summary_title(language, mode),
+              text: fallback_summary_text(source_segments, language)
+            })
 
-    {completed_job, summary}
+          summary =
+            Model.new_summary(
+              meeting.id,
+              language,
+              mode,
+              source_segment_ids,
+              result.title,
+              result.text
+            )
+
+          job =
+            jobs_by_language
+            |> Map.fetch!(language)
+            |> Model.update_job(%{status: "completed", output_artifact_id: summary.id})
+
+          {job, summary}
+        end)
+        |> Enum.unzip()
+
+      {:error, reason} ->
+        requested_languages
+        |> Enum.map(fn language ->
+          summary =
+            Model.new_summary(
+              meeting.id,
+              language,
+              mode,
+              source_segment_ids,
+              fallback_summary_title(language, mode),
+              fallback_summary_text(source_segments, language)
+            )
+
+          job =
+            jobs_by_language
+            |> Map.fetch!(language)
+            |> Model.update_job(%{
+              status: "failed",
+              error: inspect(reason),
+              output_artifact_id: summary.id
+            })
+
+          {job, summary}
+        end)
+        |> Enum.unzip()
+    end
   end
 
   defp log_inference_failure(kind, reason) do
     Logger.error("#{kind} failed: #{reason}")
+  end
+
+  defp meeting_idle_timeout_ms do
+    Application.get_env(:kebin, :meeting_idle_timeout_ms, @meeting_idle_timeout_ms)
   end
 
   defp meta_value(meta, key) when is_map(meta) do

@@ -87,6 +87,14 @@ defmodule Kebin.Inference.MockAdapter do
   end
 
   @impl true
+  def summarize_many(meeting, segments, languages, mode) do
+    Enum.map(languages, fn language ->
+      summary = summarize(meeting, segments, language, mode)
+      Map.put(summary, :language, language)
+    end)
+  end
+
+  @impl true
   def synthesize(text, _voice_profile) do
     duration_ms = max(String.length(text) * 35, 1800)
     file_name = "tts-#{System.system_time(:millisecond)}.wav"

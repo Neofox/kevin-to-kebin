@@ -572,10 +572,29 @@ const CopyMeetingId = {
   }
 }
 
+const TranscriptFeed = {
+  mounted() {
+    this.scrollToLatest()
+  },
+
+  updated() {
+    this.scrollToLatest()
+  },
+
+  scrollToLatest() {
+    if (this.el.dataset.live !== "true") return
+
+    window.requestAnimationFrame(() => {
+      this.el.scrollTop = this.el.scrollHeight
+    })
+  },
+}
+
 const hooks = {
   ...colocatedHooks,
   MeetingPublisher,
   CopyMeetingId,
+  TranscriptFeed,
 }
 
 const liveSocket = new LiveSocket("/live", Socket, {

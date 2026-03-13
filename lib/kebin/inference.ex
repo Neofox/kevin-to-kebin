@@ -13,6 +13,10 @@ defmodule Kebin.Inference do
     adapter().summarize(meeting, segments, language, mode)
   end
 
+  def summarize_many(meeting, segments, languages, mode) do
+    adapter().summarize_many(meeting, segments, languages, mode)
+  end
+
   def synthesize(text, voice_profile) do
     adapter().synthesize(text, voice_profile)
   end

@@ -440,3 +440,28 @@ And **never** do this:
 
 <!-- usage-rules-end -->
 
+## Design Context
+
+### Users
+Kebin is primarily used by the internal product team: QA, iOS, Android, backend, and frontend coworkers. The interface supports real working sessions rather than public marketing traffic, so the product should optimize for repeat usage, quick comprehension, and reliable operation during live meetings.
+
+The main job to be done is to let the team create or join a local meeting room, control live transcription confidently, monitor what the system is doing, and review the resulting transcript, translation, summary, and replay without friction.
+
+### Brand Personality
+The brand personality is smart, technical, and convenient.
+
+The emotional goals are confidence and technical control. The UI should feel dependable, legible, and intentionally engineered. It should not feel flashy for its own sake or visually extreme.
+
+### Aesthetic Direction
+Preserve the product's current warm, tactile, editorial foundation only where it improves clarity, but reduce any styling that makes navigation feel harder or more distracting. Favor a balanced, professional interface: polished and distinctive, but easier to scan and operate under real meeting pressure.
+
+Design for both light mode and dark mode as first-class experiences. Keep contrast and information hierarchy strong in both themes. There are no required brand colors, but avoid letting visual experimentation overpower usability.
+
+Anti-direction: do not push the interface toward an overly extreme, overly decorative, or hard-to-navigate style.
+
+### Design Principles
+1. Prioritize operational clarity over visual novelty.
+2. Make system state, controls, and meeting roles obvious at a glance.
+3. Express technical capability with calm, structured UI rather than dense or intimidating visuals.
+4. Keep the interface polished and distinctive, but never at the cost of navigation speed or readability.
+5. Treat light and dark themes as equally complete, usable experiences.

@@ -60,15 +60,13 @@ defmodule Kebin.Inference.ServiceAdapter do
 
     Input:
     #{text}
-
-    /no_think
     """
 
     llm_json!(
       system_prompt: "You translate meeting transcripts.",
       user_prompt: prompt,
       temperature: 0.1,
-      max_tokens: 300,
+      max_tokens: 1000,
       schema: %{
         "name" => "translation_response",
         "strict" => true,
@@ -100,15 +98,13 @@ defmodule Kebin.Inference.ServiceAdapter do
 
     Transcript:
     #{transcript}
-
-    /no_think
     """
 
     llm_json!(
       system_prompt: "You write meeting summaries for a transcript archive.",
       user_prompt: prompt,
       temperature: 0.2,
-      max_tokens: 900,
+      max_tokens: 5_000,
       schema: %{
         "name" => "meeting_summary",
         "strict" => true,
@@ -123,6 +119,57 @@ defmodule Kebin.Inference.ServiceAdapter do
       }
     )
     |> normalize_summary(language, mode)
+  end
+
+  @impl true
+  def summarize_many(meeting, segments, languages, mode) do
+    transcript = summary_transcript(segments)
+    requested_languages = Enum.uniq(languages)
+    language_list = Enum.map_join(requested_languages, ", ", &language_name/1)
+
+    llm_json!(
+      system_prompt: "You write meeting summaries for a transcript archive.",
+      user_prompt: """
+      Summarize this meeting transcript in these languages: #{language_list}.
+      You must return exactly one summary entry for each requested language.
+      Do not omit any requested language.
+      Use the mode "#{mode}" as intent:
+      - full: summarize the complete meeting
+      - auto-final: final summary after the meeting ended
+      - any other value: summarize only the selected range
+
+      Meeting title: #{meeting.title}
+
+      Transcript:
+      #{transcript}
+      """,
+      temperature: 0.2,
+      max_tokens: 10_000,
+      schema: %{
+        "name" => "meeting_summaries",
+        "strict" => true,
+        "schema" => %{
+          "type" => "object",
+          "properties" => %{
+            "summaries" => %{
+              "type" => "array",
+              "items" => %{
+                "type" => "object",
+                "properties" => %{
+                  "language" => %{"type" => "string", "enum" => requested_languages},
+                  "title" => %{"type" => "string"},
+                  "text" => %{"type" => "string"}
+                },
+                "required" => ["language", "title", "text"]
+              }
+            }
+          },
+          "required" => ["summaries"]
+        }
+      }
+    )
+    |> normalize_summaries(requested_languages, mode)
+    |> ensure_requested_summaries(meeting, segments, requested_languages, mode)
   end
 
   @impl true
@@ -161,38 +208,39 @@ defmodule Kebin.Inference.ServiceAdapter do
     }
   end
 
-  defp llm_chat!(opts) do
+  defp llm_json!(opts) do
+    body = llm_response_body!(opts)
+
+    case llm_response_json(body) do
+      nil ->
+        raise "llm response missing structured JSON payload: #{inspect(truncate_body(body))}"
+
+      payload ->
+        payload
+    end
+  end
+
+  defp llm_response_body!(opts) do
     request = %{
       model: llm_config()[:model],
       messages: [
         %{role: "system", content: opts[:system_prompt]},
         %{role: "user", content: opts[:user_prompt]}
       ],
+      extra_body: %{
+        "chat_template_kwargs" => %{
+          "enable_thinking" => false
+        }
+      },
       temperature: opts[:temperature] || 0.2,
-      max_tokens: opts[:max_tokens] || 900
+      max_tokens: opts[:max_tokens] || 9000
     }
 
-    body =
-      HttpClient.post_json!(
-        llm_config(),
-        llm_config()[:path],
-        maybe_put_response_format(request, opts[:schema])
-      )
-
-    body
-    |> llm_response_content()
-    |> case do
-      nil ->
-        raise "llm response missing choices[0].message.content: #{inspect(truncate_body(body))}"
-
-      content ->
-        sanitize_llm_output(content)
-    end
-  end
-
-  defp llm_json!(opts) do
-    llm_chat!(opts)
-    |> decode_json_output!()
+    HttpClient.post_json!(
+      llm_config(),
+      llm_config()[:path],
+      maybe_put_response_format(request, opts[:schema])
+    )
   end
 
   defp normalize_summary(payload, language, mode) do
@@ -211,6 +259,59 @@ defmodule Kebin.Inference.ServiceAdapter do
       |> String.trim()
 
     %{title: title, text: text}
+  end
+
+  defp normalize_summaries(payload, requested_languages, mode) do
+    payload
+    |> Map.get("summaries", [])
+    |> Enum.reduce(%{}, fn summary, acc ->
+      language = Map.get(summary, "language")
+
+      if language in requested_languages do
+        Map.put(acc, language, %{
+          language: language,
+          title:
+            summary
+            |> Map.get("title")
+            |> blank_to_nil()
+            |> case do
+              nil -> default_summary_title(language, mode)
+              value -> value
+            end,
+          text: Map.get(summary, "text", "") |> String.trim()
+        })
+      else
+        acc
+      end
+    end)
+    |> then(fn by_language ->
+      Enum.map(requested_languages, fn language ->
+        Map.get(by_language, language, %{
+          language: language,
+          title: default_summary_title(language, mode),
+          text: ""
+        })
+      end)
+    end)
+  end
+
+  defp ensure_requested_summaries(summaries, meeting, segments, requested_languages, mode) do
+    summaries_by_language = Map.new(summaries, &{&1.language, &1})
+
+    Enum.map(requested_languages, fn language ->
+      case Map.get(summaries_by_language, language) do
+        %{text: text} = summary when text not in [nil, ""] ->
+          summary
+
+        _missing ->
+          Logger.warning(
+            "summary batch missing language=#{language} for meeting_id=#{meeting.id}; falling back to single-language retry"
+          )
+
+          summarize(meeting, segments, language, mode)
+          |> Map.put(:language, language)
+      end
+    end)
   end
 
   defp summary_transcript([]), do: "(no transcript available)"
@@ -340,20 +441,87 @@ defmodule Kebin.Inference.ServiceAdapter do
     end
   end
 
-  defp llm_response_content(body) do
-    case get_in(body, ["choices", Access.at(0), "message", "content"]) do
-      content when is_binary(content) ->
-        content
+  defp llm_response_json(%{} = body) do
+    case llm_message_parsed(body) do
+      %{} = parsed ->
+        parsed
 
-      content when is_list(content) ->
-        Enum.map_join(content, "", &content_part_text/1)
-
-      nil ->
-        get_in(body, ["choices", Access.at(0), "text"]) ||
-          get_in(body, ["response", "output_text"]) ||
-          get_in(body, ["error", "message"])
+      _other ->
+        case llm_response_content(body) do
+          content when is_binary(content) -> decode_json_output!(sanitize_llm_output(content))
+          _other -> nil
+        end
     end
   end
+
+  defp llm_response_json(body) when is_binary(body),
+    do: decode_json_output!(sanitize_llm_output(body))
+
+  defp llm_response_json(_body), do: nil
+
+  defp llm_response_content(%{} = body) do
+    case llm_choice_message(body) do
+      %{"content" => content} when is_binary(content) ->
+        content
+
+      %{"content" => content} when is_list(content) ->
+        Enum.map_join(content, "", &content_part_text/1)
+
+      _other ->
+        llm_choice_text(body) ||
+          llm_response_output_text(body) ||
+          llm_error_message(body)
+    end
+  end
+
+  defp llm_response_content(body) when is_binary(body), do: body
+  defp llm_response_content(_body), do: nil
+
+  defp llm_choice_message(%{"choices" => [choice | _rest]}) when is_map(choice) do
+    case choice do
+      %{"message" => %{} = message} -> message
+      _other -> nil
+    end
+  end
+
+  defp llm_choice_message(_body), do: nil
+
+  defp llm_message_parsed(body) do
+    case llm_choice_message(body) do
+      %{"parsed" => %{} = parsed} ->
+        parsed
+
+      %{"content" => content} when is_list(content) ->
+        Enum.find_value(content, fn
+          %{"type" => "json_schema", "json" => %{} = parsed} -> parsed
+          %{"parsed" => %{} = parsed} -> parsed
+          _other -> nil
+        end)
+
+      _other ->
+        nil
+    end
+  end
+
+  defp llm_choice_text(%{"choices" => [choice | _rest]}) when is_map(choice) do
+    case choice do
+      %{"text" => text} when is_binary(text) -> text
+      _other -> nil
+    end
+  end
+
+  defp llm_choice_text(_body), do: nil
+
+  defp llm_response_output_text(%{"response" => %{"output_text" => text}})
+       when is_binary(text),
+       do: text
+
+  defp llm_response_output_text(_body), do: nil
+
+  defp llm_error_message(%{"error" => %{"message" => message}}) when is_binary(message),
+    do: message
+
+  defp llm_error_message(_body), do: nil
 
   defp content_part_text(%{"text" => text}) when is_binary(text), do: text
 

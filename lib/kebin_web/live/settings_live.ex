@@ -109,26 +109,41 @@ defmodule KebinWeb.SettingsLive do
   @impl true
   def render(assigns) do
     ~H"""
-    <div class="meeting-shell min-h-screen px-4 py-6 sm:px-6 lg:px-10">
-      <Layouts.flash_group flash={@flash} />
-      <main class="mx-auto flex max-w-6xl flex-col gap-6">
-        <section class="paper-panel rounded-[2.2rem] px-6 py-6 lg:px-8">
-          <div class="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
-            <div>
-              <.link navigate={~p"/"} class="eyebrow-link">Lobby</.link>
-              <h1 class="display-title mt-3">Settings</h1>
-              <p class="mt-3 max-w-3xl text-sm leading-7 text-stone-700">
-                Global server settings are shared by all users. Choose the preferred translation language and manage cloned voice reference profiles here.
-              </p>
-            </div>
+    <Layouts.app flash={@flash}>
+      <div class="mx-auto flex min-h-screen max-w-5xl flex-col gap-6 px-4 py-4 sm:px-6 lg:px-8">
+        <header class="flex flex-wrap items-start justify-between gap-4 border-b border-base-300 pb-4">
+          <div>
+            <p class="text-xs font-semibold uppercase tracking-[0.16em] text-base-content/55">
+              Settings
+            </p>
+            <h1 class="mt-2 text-3xl font-semibold tracking-tight text-base-content sm:text-4xl">
+              Shared meeting defaults
+            </h1>
+            <p class="mt-2 max-w-2xl text-sm leading-6 text-base-content/70 sm:text-base">
+              Manage the default translation target and the voice profiles used for replay generation.
+            </p>
           </div>
-        </section>
 
-        <section class="grid gap-6 lg:grid-cols-[0.9fr_1.1fr]">
-          <section class="paper-panel rounded-[2.2rem] px-6 py-6 lg:px-8">
-            <p class="section-kicker">Translation</p>
-            <h2 class="section-title">Preferred target language</h2>
-            <.form for={@settings_form} phx-submit="save_settings" class="mt-5 space-y-4">
+          <.link navigate={~p"/"} class="btn btn-sm btn-outline">
+            <.icon name="hero-arrow-left" class="size-4" /> Back to meetings
+          </.link>
+        </header>
+
+        <main class="grid gap-6 lg:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">
+          <section class="rounded-box border border-base-300 bg-base-100 p-5">
+            <p class="text-xs font-semibold uppercase tracking-[0.16em] text-base-content/55">
+              Translation
+            </p>
+            <h2 class="mt-2 text-xl font-semibold tracking-tight text-base-content">
+              Default target language
+            </h2>
+
+            <.form
+              for={@settings_form}
+              id="settings-form"
+              phx-submit="save_settings"
+              class="mt-5 space-y-4"
+            >
               <.input
                 field={@settings_form[:preferred_translation_language]}
                 type="select"
@@ -138,71 +153,95 @@ defmodule KebinWeb.SettingsLive do
                   {"Japanese", "ja"},
                   {"Chinese", "zh"}
                 ]}
-                class="select select-bordered w-full bg-white"
+                class="select select-bordered w-full"
               />
-              <.button class="btn w-full bg-stone-900 text-white hover:bg-stone-700">
-                Save Settings
+              <.button id="save-settings-button" class="btn btn-primary w-full">
+                Save default language
               </.button>
             </.form>
           </section>
 
-          <section class="paper-panel rounded-[2.2rem] px-6 py-6 lg:px-8">
-            <p class="section-kicker">Voice profiles</p>
-            <h2 class="section-title">Shared cloned playback references</h2>
+          <section class="rounded-box border border-base-300 bg-base-100">
+            <div class="flex items-center justify-between gap-4 border-b border-base-300 px-5 py-4">
+              <div>
+                <p class="text-xs font-semibold uppercase tracking-[0.16em] text-base-content/55">
+                  Voice profiles
+                </p>
+                <h2 class="mt-2 text-xl font-semibold tracking-tight text-base-content">
+                  Replay voice library
+                </h2>
+              </div>
+              <span class="text-sm text-base-content/55">{Enum.count(@voice_profiles)} saved</span>
+            </div>
 
-            <.form
-              for={@voice_form}
-              phx-change="validate_voice_profile"
-              phx-submit="save_voice_profile"
-              class="mt-5 space-y-4"
-            >
-              <.input
-                field={@voice_form[:name]}
-                label="Name"
-                placeholder="Team leader"
-                class="input input-bordered w-full bg-white"
-              />
-              <.input
-                field={@voice_form[:reference_text]}
-                type="textarea"
-                label="Reference text"
-                placeholder="Paste the transcript for the reference audio."
-                class="textarea textarea-bordered min-h-28 w-full bg-white"
-              />
-              <div class="space-y-2">
-                <label class="text-sm font-semibold text-stone-700">Reference audio</label>
-                <.live_file_input
-                  upload={@uploads.voice_sample}
-                  class="file-input file-input-bordered w-full bg-white"
+            <div class="grid gap-6 p-5 lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]">
+              <.form
+                for={@voice_form}
+                id="voice-profile-form"
+                phx-change="validate_voice_profile"
+                phx-submit="save_voice_profile"
+                class="space-y-4"
+              >
+                <.input
+                  field={@voice_form[:name]}
+                  label="Name"
+                  placeholder="Team lead"
+                  class="input input-bordered w-full"
                 />
-              </div>
-              <.button class="btn w-full border-none bg-[var(--ember)] text-white hover:bg-[var(--oxide)]">
-                Save Voice Profile
-              </.button>
-            </.form>
-
-            <div class="mt-6 space-y-3">
-              <div :for={profile <- @voice_profiles} class="voice-card">
-                <div class="flex items-center justify-between gap-3">
-                  <p class="font-semibold text-stone-900">{profile.name}</p>
-                  <span class="font-mono text-xs text-stone-500">{profile.id}</span>
+                <.input
+                  field={@voice_form[:reference_text]}
+                  type="textarea"
+                  label="Reference text"
+                  placeholder="Paste the transcript for the reference audio."
+                  class="textarea textarea-bordered min-h-40 w-full"
+                />
+                <div class="space-y-2">
+                  <label
+                    class="text-xs font-semibold uppercase tracking-[0.16em] text-base-content/55"
+                    for="voice-sample"
+                  >
+                    Reference audio
+                  </label>
+                  <.live_file_input
+                    id="voice-sample"
+                    upload={@uploads.voice_sample}
+                    class="file-input file-input-bordered w-full"
+                  />
                 </div>
-                <p class="mt-2 text-xs uppercase tracking-[0.22em] text-stone-500">
-                  {profile.original_file_name}
-                </p>
-                <p :if={profile.reference_text} class="mt-3 text-sm leading-6 text-stone-700">
-                  {profile.reference_text}
-                </p>
-              </div>
+                <.button id="save-voice-profile-button" class="btn btn-primary w-full">
+                  Save voice profile
+                </.button>
+              </.form>
 
-              <div :if={@voice_profiles == []} class="empty-card">
-                No saved voice profiles yet.
+              <div class="space-y-3">
+                <div
+                  :if={@voice_profiles == []}
+                  class="rounded-box border border-dashed border-base-300 px-4 py-4 text-sm leading-6 text-base-content/65"
+                >
+                  No saved voice profiles yet. Add one here so archived meetings can generate replay audio.
+                </div>
+
+                <div
+                  :for={profile <- @voice_profiles}
+                  class="rounded-box border border-base-300 px-4 py-4"
+                >
+                  <div class="flex items-start justify-between gap-3">
+                    <div>
+                      <p class="text-sm font-semibold text-base-content">{profile.name}</p>
+                      <p class="mt-1 text-xs text-base-content/55">{profile.original_file_name}</p>
+                    </div>
+                    <span class="font-mono text-xs text-base-content/50">{profile.id}</span>
+                  </div>
+                  <p :if={profile.reference_text} class="mt-3 text-sm leading-6 text-base-content/70">
+                    {profile.reference_text}
+                  </p>
+                </div>
               </div>
             </div>
           </section>
-        </section>
-      </main>
-    </div>
+        </main>
+      </div>
+    </Layouts.app>
     """
   end
 

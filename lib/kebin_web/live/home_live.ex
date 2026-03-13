@@ -42,102 +42,146 @@ defmodule KebinWeb.HomeLive do
   @impl true
   def render(assigns) do
     ~H"""
-    <div class="meeting-shell min-h-screen px-4 py-6 sm:px-6 lg:px-10">
-      <Layouts.flash_group flash={@flash} />
-      <main class="mx-auto flex max-w-7xl flex-col gap-6">
-        <section class="hero-slab">
-          <div class="space-y-5">
-            <div class="flex flex-wrap gap-4">
-              <p class="eyebrow-link">Local meeting interpreter</p>
-              <.link navigate={~p"/settings"} class="eyebrow-link">Settings</.link>
-            </div>
-            <h1 class="display-title max-w-4xl">
-              One publisher, many viewers, zero auth screens.
+    <Layouts.app flash={@flash}>
+      <div class="mx-auto flex min-h-screen max-w-6xl flex-col gap-6 px-4 py-4 sm:px-6 lg:px-8">
+        <header class="flex flex-wrap items-start justify-between gap-4 border-b border-base-300 pb-4">
+          <div>
+            <p class="text-xs font-semibold uppercase tracking-[0.16em] text-base-content/55">
+              Kebin workspace
+            </p>
+            <h1 class="mt-2 text-3xl font-semibold tracking-tight text-base-content sm:text-4xl">
+              Meetings
             </h1>
-            <p class="max-w-2xl text-base leading-7 text-stone-700 sm:text-lg">
-              Start a room, copy the meet ID, and keep everyone synced with live English transcription, Korean translation, archived summaries, and local replay.
+            <p class="mt-2 max-w-2xl text-sm leading-6 text-base-content/70 sm:text-base">
+              Create a room, join an active one, and get to the live transcript quickly.
             </p>
           </div>
 
-          <div class="grid gap-4 lg:grid-cols-2">
-            <div class="paper-panel rounded-[2rem] px-5 py-5">
-              <p class="section-kicker">Create a new meet</p>
-              <.form for={@create_form} phx-submit="create" class="mt-4 space-y-4">
-                <.input
-                  field={@create_form[:title]}
-                  label="Meeting title"
-                  placeholder="Weekly sync, architecture review, daily standup"
-                  class="input input-bordered w-full bg-white"
-                />
-                <.input
-                  field={@create_form[:asr_language]}
-                  type="select"
-                  label="Spoken language"
-                  options={asr_language_options()}
-                  class="select select-bordered w-full bg-white"
-                />
-                <.button class="btn w-full border-none bg-stone-950 text-white hover:bg-stone-800">
-                  Create and become publisher
-                </.button>
-              </.form>
-            </div>
+          <.link navigate={~p"/settings"} class="btn btn-sm btn-outline">
+            <.icon name="hero-cog-6-tooth" class="size-4" /> Settings
+          </.link>
+        </header>
 
-            <div class="paper-panel rounded-[2rem] px-5 py-5">
-              <p class="section-kicker">Join an existing meet</p>
-              <.form for={@join_form} phx-submit="join" class="mt-4 space-y-4">
-                <.input
-                  field={@join_form[:id]}
-                  label="Meet ID"
-                  placeholder="Paste the ID shared by the publisher"
-                  class="input input-bordered w-full bg-white"
-                />
-                <.button class="btn w-full border-none bg-[var(--ember)] text-white hover:bg-[var(--oxide)]">
-                  Join as viewer
-                </.button>
-              </.form>
-            </div>
-          </div>
-        </section>
+        <main class="grid gap-6 lg:grid-cols-[minmax(0,24rem)_minmax(0,1fr)]">
+          <section class="rounded-box border border-base-300 bg-base-100">
+            <div class="flex flex-col divide-y divide-base-300">
+              <section class="p-5">
+                <p class="text-xs font-semibold uppercase tracking-[0.16em] text-base-content/55">
+                  Create meeting
+                </p>
+                <h2 class="mt-2 text-xl font-semibold tracking-tight text-base-content">
+                  Start as publisher
+                </h2>
+                <p class="mt-2 text-sm leading-6 text-base-content/70">
+                  Open a room, share the meeting ID, and begin local transcription when the conversation starts.
+                </p>
 
-        <section class="paper-panel rounded-[2.2rem] px-6 py-6 lg:px-8">
-          <div class="flex items-end justify-between gap-4">
-            <div>
-              <p class="section-kicker">History</p>
-              <h2 class="section-title">Previous meets</h2>
-            </div>
-            <p class="text-sm uppercase tracking-[0.22em] text-stone-500">
-              {Enum.count(@meetings)} stored
-            </p>
-          </div>
+                <.form
+                  for={@create_form}
+                  id="create-meeting-form"
+                  phx-submit="create"
+                  class="mt-5 space-y-4"
+                >
+                  <.input
+                    field={@create_form[:title]}
+                    label="Meeting title"
+                    placeholder="Weekly sync, architecture review, daily standup"
+                    class="input input-bordered w-full"
+                  />
+                  <.input
+                    field={@create_form[:asr_language]}
+                    type="select"
+                    label="Spoken language"
+                    options={asr_language_options()}
+                    class="select select-bordered w-full"
+                  />
+                  <.button id="create-meeting-button" class="btn btn-primary w-full">
+                    Create meeting
+                  </.button>
+                </.form>
+              </section>
 
-          <div class="mt-6 grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-            <.link
-              :for={meeting <- @meetings}
-              navigate={~p"/meets/#{meeting.id}"}
-              class="history-card"
-            >
-              <div class="flex items-center justify-between gap-3">
-                <p class="font-mono text-sm font-semibold text-stone-700">{meeting.id}</p>
-                <span class={status_badge(meeting.status)}>
-                  {if meeting.status == "ended", do: "archived", else: "ongoing"}
-                </span>
+              <section class="p-5">
+                <p class="text-xs font-semibold uppercase tracking-[0.16em] text-base-content/55">
+                  Join meeting
+                </p>
+                <h2 class="mt-2 text-xl font-semibold tracking-tight text-base-content">
+                  Open as viewer
+                </h2>
+                <p class="mt-2 text-sm leading-6 text-base-content/70">
+                  Paste the meeting ID from the publisher to jump straight to the live transcript.
+                </p>
+
+                <.form
+                  for={@join_form}
+                  id="join-meeting-form"
+                  phx-submit="join"
+                  class="mt-5 space-y-4"
+                >
+                  <.input
+                    field={@join_form[:id]}
+                    label="Meeting ID"
+                    placeholder="Paste the shared ID"
+                    class="input input-bordered w-full"
+                  />
+                  <.button id="join-meeting-button" class="btn btn-outline w-full">
+                    Join meeting
+                  </.button>
+                </.form>
+              </section>
+            </div>
+          </section>
+
+          <section class="rounded-box border border-base-300 bg-base-100">
+            <div class="flex items-center justify-between gap-4 border-b border-base-300 px-5 py-4">
+              <div>
+                <p class="text-xs font-semibold uppercase tracking-[0.16em] text-base-content/55">
+                  Recent meetings
+                </p>
+                <h2 class="mt-2 text-xl font-semibold tracking-tight text-base-content">
+                  Open an existing room
+                </h2>
               </div>
-              <h3 class="mt-4 text-xl font-semibold leading-tight text-stone-900">{meeting.title}</h3>
-              <p class="mt-2 text-sm leading-6 text-stone-600">
-                {meeting.transcript_count} segments · {meeting.summary_count} summaries
-              </p>
-              <p class="mt-4 text-xs uppercase tracking-[0.22em] text-stone-500">
-                Updated {format_time(meeting.updated_at)}
-              </p>
-            </.link>
-
-            <div :if={@meetings == []} class="empty-card">
-              No meetings yet. Create one above to open the first room.
+              <span class="text-sm text-base-content/55">{Enum.count(@meetings)} stored</span>
             </div>
-          </div>
-        </section>
-      </main>
-    </div>
+
+            <div :if={@meetings == []} class="p-5">
+              <div class="rounded-box border border-dashed border-base-300 px-4 py-4 text-sm leading-6 text-base-content/65">
+                No meetings yet. Create one above to open the first room.
+              </div>
+            </div>
+
+            <div :if={@meetings != []} class="divide-y divide-base-300">
+              <.link
+                :for={meeting <- @meetings}
+                navigate={~p"/meets/#{meeting.id}"}
+                class="grid gap-3 px-5 py-4 transition-colors hover:bg-base-200/60 sm:grid-cols-[minmax(0,1fr)_auto]"
+              >
+                <div>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class={status_badge(meeting.status)}>
+                      {if meeting.status == "ended", do: "Archived", else: "Ongoing"}
+                    </span>
+                    <span class="font-mono text-xs text-base-content/55">{meeting.id}</span>
+                  </div>
+                  <h3 class="mt-3 text-sm font-semibold text-base-content sm:text-base">
+                    {meeting.title}
+                  </h3>
+                  <p class="mt-1 text-xs text-base-content/55 sm:text-sm">
+                    Updated {format_time(meeting.updated_at)}
+                  </p>
+                </div>
+
+                <div class="text-left text-xs leading-5 text-base-content/60 sm:text-right sm:text-sm">
+                  <p>{meeting.transcript_count} transcript segments</p>
+                  <p>{meeting.summary_count} summaries</p>
+                </div>
+              </.link>
+            </div>
+          </section>
+        </main>
+      </div>
+    </Layouts.app>
     """
   end
 
@@ -152,8 +196,10 @@ defmodule KebinWeb.HomeLive do
     end
   end
 
-  defp status_badge("ended"), do: "status-badge archived"
-  defp status_badge(_status), do: "status-badge live"
+  defp status_badge("ended"),
+    do: "badge badge-outline border-base-300 bg-base-200 text-base-content/65"
+
+  defp status_badge(_status), do: "badge badge-soft badge-primary"
 
   defp asr_language_options do
     Meetings.Model.asr_languages()

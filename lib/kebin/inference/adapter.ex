@@ -7,6 +7,13 @@ defmodule Kebin.Inference.Adapter do
               title: String.t(),
               text: String.t()
             }
+  @callback summarize_many(map(), [map()], [String.t()], String.t()) :: [
+              %{
+                language: String.t(),
+                title: String.t(),
+                text: String.t()
+              }
+            ]
   @callback synthesize(String.t(), map()) :: %{
               audio_url: String.t(),
               duration_ms: non_neg_integer()

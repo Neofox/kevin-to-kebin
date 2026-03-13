@@ -27,6 +27,18 @@ defmodule Kebin.Meetings.Store do
     meeting
   end
 
+  def delete_meeting(meeting) do
+    meeting
+    |> Map.get(:tts_artifacts, [])
+    |> Enum.each(&delete_generated_audio/1)
+
+    case File.rm(meeting_path(meeting.id)) do
+      :ok -> :ok
+      {:error, :enoent} -> :ok
+      {:error, reason} -> raise "failed to delete meeting #{meeting.id}: #{inspect(reason)}"
+    end
+  end
+
   def list_voice_profiles do
     ensure_dirs!()
 
@@ -112,6 +124,25 @@ defmodule Kebin.Meetings.Store do
   defp settings_path, do: config!(:storage_root) |> Path.join("settings.json")
   defp voice_uploads_dir, do: config!(:voice_upload_dir)
   defp generated_audio_dir, do: config!(:generated_audio_dir)
+
+  defp delete_generated_audio(%{audio_url: audio_url}) when is_binary(audio_url) do
+    audio_url
+    |> Path.basename()
+    |> then(&Path.join(generated_audio_dir(), &1))
+    |> File.rm()
+    |> case do
+      :ok ->
+        :ok
+
+      {:error, :enoent} ->
+        :ok
+
+      {:error, reason} ->
+        raise "failed to delete generated audio #{audio_url}: #{inspect(reason)}"
+    end
+  end
+
+  defp delete_generated_audio(_artifact), do: :ok
 
   defp config!(key), do: Application.fetch_env!(:kebin, key)
 end

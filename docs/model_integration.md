@@ -48,6 +48,11 @@ POST /chat/completions
     {"role": "system", "content": "..."},
     {"role": "user", "content": "..."}
   ],
+  "extra_body": {
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    }
+  },
   "temperature": 0.2,
   "max_tokens": 900
 }
@@ -58,7 +63,7 @@ That backend is used for:
 - `translate_segment/2`
 - `summarize/4`
 
-The adapter requests structured JSON output and appends `/no_think` so translation and summary responses do not leak reasoning text into the UI.
+The adapter requests structured JSON output and sets `extra_body.chat_template_kwargs.enable_thinking=false` so translation and summary responses do not leak reasoning text into the UI. It still strips accidental reasoning text from responses as a fallback.
 
 Recommended local server:
 

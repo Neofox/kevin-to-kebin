@@ -4,7 +4,8 @@ defmodule KebinWeb.PageControllerTest do
   test "GET /", %{conn: conn} do
     conn = get(conn, ~p"/")
     html = html_response(conn, 200)
-    assert html =~ "One publisher, many viewers, zero auth screens."
-    assert html =~ "Previous meets"
+    assert html =~ "create-meeting-form"
+    assert html =~ "join-meeting-form"
+    assert html =~ "Open an existing room"
   end
 end
